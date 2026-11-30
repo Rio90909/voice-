@@ -1,0 +1,57 @@
+<resources>
+    <string name="app_name">VoicePilot</string>
+    <string name="ime_label">VoicePilot Voice Keyboard</string>
+    <string name="ime_subtype_en_us">English (Voice Grammar Fix)</string>
+
+    <string name="nav_home">Setup</string>
+    <string name="nav_hub">Voice Hub</string>
+    <string name="nav_keyboard">Keyboard &amp; Reader</string>
+    <string name="nav_owner">Voice Lock</string>
+
+    <string name="hero_title">VoicePilot</string>
+    <string name="hero_subtitle">English-only hands-free voice control, grammar-fixing keyboard, and floating mic trigger.</string>
+    <string name="tap_to_speak">Tap to Speak</string>
+    <string name="listening_now">Listening in English…</string>
+    <string name="verifying_owner">Checking owner voice…</string>
+
+    <string name="perm_section_title">Permissions Checklist</string>
+    <string name="perm_section_subtitle">Turn on these standard Android permissions so VoicePilot can listen, type, and float over any app.</string>
+    <string name="perm_mic_title">Microphone</string>
+    <string name="perm_mic_desc">Required to hear your English voice commands, dictate text, and verify your owner voiceprint.</string>
+    <string name="perm_keyboard_title">VoicePilot Keyboard</string>
+    <string name="perm_keyboard_desc">Enable and select the VoicePilot Keyboard to speak in any app and type with English grammar fixed automatically.</string>
+    <string name="perm_overlay_title">Display Over Other Apps</string>
+    <string name="perm_overlay_desc">Lets the floating microphone button sit above every app so one tap starts listening anytime.</string>
+    <string name="perm_notif_title">Notifications</string>
+    <string name="perm_notif_desc">Keeps the floating voice button active in the background with a quick Stop control.</string>
+    <string name="perm_voice_mode_title">In-App Tap-by-Voice &amp; Intents</string>
+    <string name="perm_voice_mode_desc">Runs tap-by-voice, scrolling, screen/book reading aloud, app launching, Chrome/Facebook search, and WhatsApp drafting using standard Android permissions.</string>
+
+    <string name="status_enabled">Enabled</string>
+    <string name="status_active">Active</string>
+    <string name="status_needed">Turn On</string>
+    <string name="status_ready">Ready</string>
+
+    <string name="btn_enable_mic">Allow Microphone</string>
+    <string name="btn_open_keyboard_settings">Enable Keyboard</string>
+    <string name="btn_switch_keyboard">Select Keyboard</string>
+    <string name="btn_allow_overlay">Allow Overlay</string>
+    <string name="btn_start_floating">Start Floating Button</string>
+    <string name="btn_stop_floating">Stop Floating Button</string>
+    <string name="btn_allow_notif">Allow Notifications</string>
+
+    <string name="floating_notif_channel">Floating Voice Trigger</string>
+    <string name="floating_notif_title">VoicePilot Floating Button Active</string>
+    <string name="floating_notif_text">Tap the floating microphone over any app to speak an English command.</string>
+    <string name="floating_notif_stop">Stop Floating Button</string>
+
+    <string name="kb_tap_mic_hint">Tap the microphone and speak in English</string>
+    <string name="kb_listening">Listening… speak naturally</string>
+    <string name="kb_grammar_on">Grammar Fix ON</string>
+    <string name="kb_grammar_off">Grammar Fix OFF</string>
+    <string name="kb_undo">Undo Fix</string>
+    <string name="kb_space">Space</string>
+    <string name="kb_send">Enter</string>
+    <string name="kb_next_ime">Next KB</string>
+    <string name="kb_need_mic">Allow Microphone in VoicePilot first</string>
+</resources>

@@ -1,0 +1,223 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.voicePilotDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "voicepilot_prefs"
+)
+
+data class ReminderItem(
+    val id: String,
+    val title: String,
+    val timeLabel: String,
+    val isDone: Boolean = false
+)
+
+data class QuickContact(
+    val id: String,
+    val name: String,
+    val phoneNumber: String
+)
+
+data class VoicePilotSettings(
+    val ownerVoiceVector: List<Float> = emptyList(),
+    val ownerSampleCount: Int = 0,
+    val ownerLockEnabled: Boolean = false,
+    val ownerThreshold: Float = 0.72f,
+    val ownerPassphrase: String = "",
+    val grammarFixEnabled: Boolean = true,
+    val speakFeedbackEnabled: Boolean = true,
+    val speechRate: Float = 1.0f,
+    val reminders: List<ReminderItem> = emptyList(),
+    val quickContacts: List<QuickContact> = emptyList()
+) {
+    val isOwnerEnrolled: Boolean
+        get() = ownerVoiceVector.size == 16 && ownerSampleCount >= 3
+}
+
+class VoicePilotPreferences(private val context: Context) {
+
+    private object Keys {
+        val OWNER_VECTOR = stringPreferencesKey("owner_voice_vector")
+        val OWNER_SAMPLE_COUNT = intPreferencesKey("owner_sample_count")
+        val OWNER_LOCK_ENABLED = booleanPreferencesKey("owner_lock_enabled")
+        val OWNER_THRESHOLD = floatPreferencesKey("owner_threshold")
+        val OWNER_PASSPHRASE = stringPreferencesKey("owner_passphrase")
+        val GRAMMAR_FIX_ENABLED = booleanPreferencesKey("grammar_fix_enabled")
+        val SPEAK_FEEDBACK_ENABLED = booleanPreferencesKey("speak_feedback_enabled")
+        val SPEECH_RATE = floatPreferencesKey("speech_rate")
+        val REMINDERS = stringPreferencesKey("reminders_serialized")
+        val QUICK_CONTACTS = stringPreferencesKey("quick_contacts_serialized")
+    }
+
+    val settingsFlow: Flow<VoicePilotSettings> = context.voicePilotDataStore.data.map { prefs ->
+        VoicePilotSettings(
+            ownerVoiceVector = decodeFloats(prefs[Keys.OWNER_VECTOR].orEmpty()),
+            ownerSampleCount = prefs[Keys.OWNER_SAMPLE_COUNT] ?: 0,
+            ownerLockEnabled = prefs[Keys.OWNER_LOCK_ENABLED] ?: false,
+            ownerThreshold = prefs[Keys.OWNER_THRESHOLD] ?: 0.72f,
+            ownerPassphrase = prefs[Keys.OWNER_PASSPHRASE].orEmpty(),
+            grammarFixEnabled = prefs[Keys.GRAMMAR_FIX_ENABLED] ?: true,
+            speakFeedbackEnabled = prefs[Keys.SPEAK_FEEDBACK_ENABLED] ?: true,
+            speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
+            reminders = decodeReminders(prefs[Keys.REMINDERS].orEmpty()),
+            quickContacts = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
+        )
+    }
+
+    suspend fun getSnapshot(): VoicePilotSettings = settingsFlow.first()
+
+    suspend fun saveOwnerVoiceSample(averagedVector: List<Float>, sampleCount: Int) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.OWNER_VECTOR] = averagedVector.joinToString(",")
+            prefs[Keys.OWNER_SAMPLE_COUNT] = sampleCount
+            if (sampleCount >= 3) {
+                prefs[Keys.OWNER_LOCK_ENABLED] = true
+            }
+        }
+    }
+
+    suspend fun clearOwnerVoiceProfile() {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs.remove(Keys.OWNER_VECTOR)
+            prefs[Keys.OWNER_SAMPLE_COUNT] = 0
+            prefs[Keys.OWNER_LOCK_ENABLED] = false
+        }
+    }
+
+    suspend fun setOwnerLockEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.OWNER_LOCK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setOwnerThreshold(threshold: Float) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.OWNER_THRESHOLD] = threshold.coerceIn(0.60f, 0.90f)
+        }
+    }
+
+    suspend fun setOwnerPassphrase(passphrase: String) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.OWNER_PASSPHRASE] = passphrase.trim().lowercase()
+        }
+    }
+
+    suspend fun setGrammarFixEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.GRAMMAR_FIX_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setSpeakFeedbackEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.SPEAK_FEEDBACK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setSpeechRate(rate: Float) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.SPEECH_RATE] = rate.coerceIn(0.6f, 1.8f)
+        }
+    }
+
+    suspend fun addReminder(title: String, timeLabel: String) {
+        context.voicePilotDataStore.edit { prefs ->
+            val current = decodeReminders(prefs[Keys.REMINDERS].orEmpty()).toMutableList()
+            val item = ReminderItem(
+                id = System.currentTimeMillis().toString(),
+                title = sanitizeField(title),
+                timeLabel = sanitizeField(timeLabel),
+                isDone = false
+            )
+            current.add(0, item)
+            prefs[Keys.REMINDERS] = encodeReminders(current.take(25))
+        }
+    }
+
+    suspend fun toggleReminder(id: String) {
+        context.voicePilotDataStore.edit { prefs ->
+            val updated = decodeReminders(prefs[Keys.REMINDERS].orEmpty()).map { item ->
+                if (item.id == id) item.copy(isDone = !item.isDone) else item
+            }
+            prefs[Keys.REMINDERS] = encodeReminders(updated)
+        }
+    }
+
+    suspend fun deleteReminder(id: String) {
+        context.voicePilotDataStore.edit { prefs ->
+            val updated = decodeReminders(prefs[Keys.REMINDERS].orEmpty()).filterNot { it.id == id }
+            prefs[Keys.REMINDERS] = encodeReminders(updated)
+        }
+    }
+
+    suspend fun addQuickContact(name: String, phoneNumber: String) {
+        val cleanName = sanitizeField(name).trim()
+        val cleanPhone = phoneNumber.filter { it.isDigit() || it == '+' }
+        if (cleanName.isBlank() || cleanPhone.isBlank()) return
+        context.voicePilotDataStore.edit { prefs ->
+            val current = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
+                .filterNot { it.name.equals(cleanName, ignoreCase = true) }
+                .toMutableList()
+            current.add(0, QuickContact(System.currentTimeMillis().toString(), cleanName, cleanPhone))
+            prefs[Keys.QUICK_CONTACTS] = encodeContacts(current.take(30))
+        }
+    }
+
+    suspend fun deleteQuickContact(id: String) {
+        context.voicePilotDataStore.edit { prefs ->
+            val updated = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty()).filterNot { it.id == id }
+            prefs[Keys.QUICK_CONTACTS] = encodeContacts(updated)
+        }
+    }
+
+    private fun sanitizeField(value: String): String =
+        value.replace("|", " ").replace("\n", " ").trim()
+
+    private fun decodeFloats(raw: String): List<Float> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(",").mapNotNull { it.toFloatOrNull() }
+    }
+
+    private fun encodeReminders(items: List<ReminderItem>): String =
+        items.joinToString("\n") { "${it.id}|${it.title}|${it.timeLabel}|${it.isDone}" }
+
+    private fun decodeReminders(raw: String): List<ReminderItem> {
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().mapNotNull { line ->
+            val parts = line.split("|")
+            if (parts.size >= 4) {
+                ReminderItem(
+                    id = parts[0],
+                    title = parts[1],
+                    timeLabel = parts[2],
+                    isDone = parts[3].toBooleanStrictOrNull() ?: false
+                )
+            } else null
+        }.toList()
+    }
+
+    private fun encodeContacts(items: List<QuickContact>): String =
+        items.joinToString("\n") { "${it.id}|${it.name}|${it.phoneNumber}" }
+
+    private fun decodeContacts(raw: String): List<QuickContact> {
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence().mapNotNull { line ->
+            val parts = line.split("|")
+            if (parts.size >= 3) {
+                QuickContact(id = parts[0], name = parts[1], phoneNumber = parts[2])
+            } else null
+        }.toList()
+    }
+}

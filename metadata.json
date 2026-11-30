@@ -1,0 +1,6 @@
+{
+  "name": "VoicePilot",
+  "description": "Hands-free English voice control assistant with custom grammar-fixing voice keyboard, floating voice trigger, owner voice profile, and voice-driven screen actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
