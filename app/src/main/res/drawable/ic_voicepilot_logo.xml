@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VoicePilot v3 — Pink Ring logo (FINAL, picked by Rio 2026-12-01).
+     White circle, pink ring (#db2777), pink mic on a soft pink disc (#fde7f0),
+     tiny pink sparkle top-right. Used as the launcher icon foreground and the
+     small app-bar mark. Viewport 108x108 (adaptive icon standard). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- White circle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,12 A42,42 0 1,0 54,96 A42,42 0 1,0 54,12 Z" />
+    <!-- Soft pink disc behind the mic -->
+    <path
+        android:fillColor="#FDE7F0"
+        android:pathData="M54,26 A28,28 0 1,0 54,82 A28,28 0 1,0 54,26 Z" />
+    <!-- Mic capsule -->
+    <path
+        android:fillColor="#DB2777"
+        android:pathData="M46,40 L46,52 A8,8 0 0,0 62,52 L62,40 A8,8 0 0,0 46,40 Z" />
+    <!-- Mic arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M42,52 A12,12 0 0,0 66,52"
+        android:strokeColor="#DB2777"
+        android:strokeWidth="5"
+        android:strokeLineCap="round" />
+    <!-- Mic stem -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,64 L54,72"
+        android:strokeColor="#DB2777"
+        android:strokeWidth="5"
+        android:strokeLineCap="round" />
+    <!-- Mic base -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M46,74 L62,74"
+        android:strokeColor="#DB2777"
+        android:strokeWidth="5"
+        android:strokeLineCap="round" />
+    <!-- Tiny pink sparkle, top-right -->
+    <path
+        android:fillColor="#EC4899"
+        android:pathData="M78,20 L80.2,25.8 L86,28 L80.2,30.2 L78,36 L75.8,30.2 L70,28 L75.8,25.8 Z" />
+    <!-- Pink ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,12 A42,42 0 1,0 54,96 A42,42 0 1,0 54,12 Z"
+        android:strokeColor="#DB2777"
+        android:strokeWidth="6" />
+</vector>
