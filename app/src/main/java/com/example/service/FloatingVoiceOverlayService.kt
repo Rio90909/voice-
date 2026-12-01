@@ -121,7 +121,7 @@ class FloatingVoiceOverlayService : Service() {
         // v3 fix #5: 24/7 listening restarts after EVERY result AND every error,
         // with a short pause — one missed word never kills listening.
         SharedSpeechRecognition.backgroundSessionEndHandler = {
-            maybeContinueAlwaysListening()
+            serviceScope.launch { maybeContinueAlwaysListening() }
         }
 
         // v3 fix #9: hide the floating orb while the VoicePilot app itself is open,
