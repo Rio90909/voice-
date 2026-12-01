@@ -94,7 +94,7 @@ import kotlinx.coroutines.launch
  * status line → big pink mic + "Tap to speak" → heard line → 3 switches →
  * "All set" green line OR only the unfinished setup steps → wide Doctor
  * button → ALL SECTIONS (12 tiles, 2 columns).
- *
+
  * MUST stay scrollable (LazyColumn): the 12 sections do not fit on one
  * screen. Smooth, no lag — fixes #1–3 apply (no heavy work on this screen,
  * no per-frame recomposition).
@@ -121,6 +121,7 @@ fun SetupHomeScreen(
     onOpenOverlaySettings: () -> Unit,
     onOpenWriteSettings: () -> Unit,
     onToggleFloatingOverlay: (Boolean) -> Unit,
+    onToggleVoiceTypingMic: (Boolean) -> Unit,
     onToggleAlwaysListening: (Boolean) -> Unit,
     onToggleTalkBack: (Boolean) -> Unit,
     onToggleOfflineOnly: (Boolean) -> Unit,
@@ -400,7 +401,7 @@ fun SetupHomeScreen(
             )
         }
 
-        // 4 — Three switches: Floating Mic, Always-Listening, Talk-Back
+        // 4 — Four switches: Floating Mic, Voice Typing Mic, Always-Listening, Talk-Back
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -416,6 +417,20 @@ fun SetupHomeScreen(
                         onCheckedChange = { on ->
                             if (on && !permissions.overlayGranted) onOpenOverlaySettings()
                             else onToggleFloatingOverlay(on)
+                        }
+                    )
+                    HorizontalDivider(color = PinkRoseBorder.copy(alpha = 0.6f))
+                    // v3 fix #37 — tiny floating mic ONLY for voice typing
+                    // (Wispr Flow style): tap, speak, it types in any app,
+                    // with whatever keyboard Rio is already using.
+                    QuickToggleRow(
+                        title = "Voice Typing Mic",
+                        subtitle = "Tiny floating mic. Tap, speak, it types anywhere.",
+                        checked = settings.voiceTypingMicEnabled,
+                        tag = "voice_typing_mic_switch",
+                        onCheckedChange = { on ->
+                            if (on && !permissions.overlayGranted) onOpenOverlaySettings()
+                            else onToggleVoiceTypingMic(on)
                         }
                     )
                     HorizontalDivider(color = PinkRoseBorder.copy(alpha = 0.6f))
