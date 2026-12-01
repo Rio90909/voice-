@@ -127,7 +127,10 @@ fun SetupHomeScreen(
     onOpenVoiceHub: () -> Unit,
     onOpenVoiceLock: () -> Unit,
     onOpenKeyboard: () -> Unit = {},
-    onOpenMemory: () -> Unit = {}
+    onOpenMemory: () -> Unit = {},
+    onOpenAiChat: () -> Unit = {},
+    onOpenTranslator: () -> Unit = {},
+    onOpenTasks: () -> Unit = {}
 ) {
     val listState = rememberLazyListState()
     RegisterVoiceScrollable(listState)
@@ -243,13 +246,13 @@ fun SetupHomeScreen(
     val sections = remember {
         listOf(
             HomeSection("Voice", "Talk to your phone", Icons.Filled.RecordVoiceOver, onOpenVoiceHub),
-            HomeSection("AI Chat", "Ask Gemini, it remembers you", Icons.Filled.Chat, onOpenVoiceHub),
+            HomeSection("AI Chat", "Ask Gemini, it remembers you", Icons.Filled.Chat, onOpenAiChat),
             HomeSection("Keyboard", "Pink voice keyboard", Icons.Filled.Keyboard, onOpenKeyboard),
-            HomeSection("Translator", "Urdu ↔ English, spoken aloud", Icons.Filled.Translate, onOpenKeyboard),
+            HomeSection("Translator", "Urdu ↔ English, spoken aloud", Icons.Filled.Translate, onOpenTranslator),
             HomeSection("WhatsApp & Calls", "Send & schedule by voice", Icons.Filled.Call, onOpenVoiceHub),
             HomeSection("Search", "Search any app by voice", Icons.Filled.Search, onOpenVoiceHub),
             HomeSection("Memory", "What VoicePilot remembers", Icons.Filled.Psychology, onOpenMemory),
-            HomeSection("Routines", "Good morning & more", Icons.Filled.Schedule, onOpenMemory),
+            HomeSection("Routines", "Good morning & more", Icons.Filled.Schedule, onOpenTasks),
             HomeSection("Read Aloud", "Books & screen, read aloud", Icons.Filled.MenuBook, onOpenKeyboard),
             HomeSection("Safety & Keys", "Voice lock & API keys", Icons.Filled.Shield, onOpenVoiceLock),
             HomeSection("Setup", "Permissions & checks", Icons.Filled.Settings, {
