@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v3 Final v4.0 — voice access button, idle: white circle, pink ring.
+     Looks different from the solid pink voice-typing mic on purpose, so
+     Rio can tell the two floating buttons apart at a glance. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="#FFFFFF" />
+    <stroke
+        android:width="2dp"
+        android:color="#DB2777" />
+</shape>

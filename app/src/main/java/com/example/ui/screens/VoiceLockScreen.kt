@@ -88,6 +88,9 @@ fun VoiceLockScreen(
     onSetSafetyLevel: (SafetyLevel) -> Unit,
     onSaveByokKey: (ByokProvider, String) -> Unit,
     onTestProvider: (ByokProvider) -> Unit,
+    // v3 Final v4.0 — "Test voice" button in the Voice card.
+    voiceTestMessage: String? = null,
+    onTestVoice: () -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val listState = rememberLazyListState()
@@ -175,6 +178,30 @@ fun VoiceLockScreen(
                             onCheckedChange = onChatVoiceToggle,
                             modifier = Modifier.testTag("chat_voice_switch")
                         )
+                    }
+                    // v3 Final v4.0 — "Test voice": speaks one line and says
+                    // which voice answered, so Rio can prove on his phone
+                    // whether the Gemini voice works or the phone voice had
+                    // to step in.
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = onTestVoice,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Test voice", maxLines = 1)
+                        }
+                        if (voiceTestMessage != null) {
+                            Text(
+                                voiceTestMessage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(2f)
+                            )
+                        }
                     }
                 }
             }

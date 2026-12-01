@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -104,7 +108,10 @@ fun AiChatScreen(
     onAskAboutImage: (String, String, String) -> Unit,
     onOpenMemory: () -> Unit,
     onOpenTranslator: () -> Unit,
-    onOpenTasks: () -> Unit
+    onOpenTasks: () -> Unit,
+    // v3 Final v4.0 — when false, a small hint explains why the Gemini
+    // voice and pictures need the key re-pasted in Settings.
+    hasGeminiKey: Boolean = true
 ) {
     var draft by remember { mutableStateOf("") }
     var modelMenuOpen by remember { mutableStateOf(false) }
@@ -151,17 +158,52 @@ fun AiChatScreen(
             .background(PinkRoseBackground)
             .padding(16.dp)
     ) {
-        Text("AI Chat", fontSize = 24.sp, color = PinkRoseText)
-        Text(
-            "Talk with the AI — it remembers what you said. Ask by text or voice, send a picture, or ask for code and preview it here.",
-            fontSize = 14.sp,
-            color = PinkRoseTextMuted
-        )
+        // v3 Final v4.0 — clean header: pink avatar + title, no clutter.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(PinkRosePrimary, shape = CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Mic,
+                    contentDescription = null,
+                    tint = androidx.compose.ui.graphics.Color.White,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column {
+                Text("AI Chat", fontSize = 24.sp, color = PinkRoseText, fontWeight = FontWeight.Bold)
+                Text(
+                    "Talk with the AI — it remembers what you said.",
+                    fontSize = 14.sp,
+                    color = PinkRoseTextMuted
+                )
+            }
+        }
+        if (!hasGeminiKey) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                "Your Gemini key is not saved — add it in Settings for the Gemini voice and pictures.",
+                fontSize = 13.sp,
+                color = PinkRoseTextMuted
+            )
+        }
         Spacer(modifier = Modifier.height(10.dp))
         // v3 Phase 4 fix #56 — model picker + voice-replies switch.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = { modelMenuOpen = true }) {
-                Text("Model: ${aiModel.removePrefix("gemini-")}")
+            OutlinedButton(
+                onClick = { modelMenuOpen = true },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    "Model: ${aiModel.removePrefix("gemini-")}",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 13.sp
+                )
             }
             DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
                 GEMINI_DIRECT_MODELS.forEach { model ->
@@ -174,31 +216,55 @@ fun AiChatScreen(
                     )
                 }
             }
-            OutlinedButton(onClick = { onChatVoiceToggle(!chatVoiceEnabled) }) {
-                Text(if (chatVoiceEnabled) "Voice replies: On" else "Voice replies: Off")
+            OutlinedButton(
+                onClick = { onChatVoiceToggle(!chatVoiceEnabled) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    if (chatVoiceEnabled) "Voice: On" else "Voice: Off",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 13.sp
+                )
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { if (isLive) onStopLive() else onStartLive() },
-                colors = ButtonDefaults.buttonColors(containerColor = PinkRosePrimary)
+                colors = ButtonDefaults.buttonColors(containerColor = PinkRosePrimary),
+                modifier = Modifier.weight(1f)
             ) {
                 Icon(
                     imageVector = if (isLive) Icons.Filled.Stop else Icons.Filled.Mic,
                     contentDescription = null
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(if (isLive) "Stop live talk" else "Start live talk")
+                Text(
+                    if (isLive) "Stop live talk" else "Start live talk",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            OutlinedButton(onClick = onClearChat) { Text("Clear chat") }
+            OutlinedButton(
+                onClick = onClearChat,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Clear chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         // v3 Phase 4 fix #49 — Memory, Translator and Tasks live in here.
         Spacer(modifier = Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onOpenMemory) { Text("Memory") }
-            OutlinedButton(onClick = onOpenTranslator) { Text("Translator") }
-            OutlinedButton(onClick = onOpenTasks) { Text("Tasks") }
+            OutlinedButton(onClick = onOpenMemory, modifier = Modifier.weight(1f)) {
+                Text("Memory", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            }
+            OutlinedButton(onClick = onOpenTranslator, modifier = Modifier.weight(1f)) {
+                Text("Translator", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            }
+            OutlinedButton(onClick = onOpenTasks, modifier = Modifier.weight(1f)) {
+                Text("Tasks", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            }
         }
         if (isLive) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -210,37 +276,87 @@ fun AiChatScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f).fillMaxWidth()
         ) {
-            items(chatMessages) { msg ->
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (msg.role == "user") PinkRosePrimaryLight else PinkRoseSurface
-                    ),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = msg.text,
-                            color = PinkRoseText,
-                            fontSize = 15.sp
-                        )
-                        if (msg.role == "ai") {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                // v3 Phase 4 fix #39 — hear this one reply.
-                                IconButton(onClick = { onSpeakMessage(msg.text) }) {
-                                    Icon(
-                                        imageVector = Icons.Filled.VolumeUp,
-                                        contentDescription = "Hear this reply",
-                                        tint = PinkRosePrimary
-                                    )
+            // v3 Final v4.0 — empty state: a warm greeting, like a person
+            // saying hello, with three things to try. No empty white box.
+            if (chatMessages.isEmpty() && liveMessages.isEmpty() && !chatBusy) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = PinkRosePrimaryLight),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                "Hello, Rio — how are you?",
+                                fontSize = 20.sp,
+                                color = PinkRoseText,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                "Ask me anything, or try one of these:",
+                                fontSize = 14.sp,
+                                color = PinkRoseTextMuted
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("Say hello", "Fix my grammar", "Birthday wish").forEach { suggestion ->
+                                    OutlinedButton(
+                                        onClick = { onSendChat(suggestion) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            suggestion,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontSize = 12.sp
+                                        )
+                                    }
                                 }
-                                // v3 Phase 4 fix #50 — preview code the AI wrote.
-                                val html = extractHtmlCode(msg.text)
-                                if (html != null) {
-                                    TextButton(onClick = { previewHtml = html }) {
-                                        Text("Preview")
+                            }
+                        }
+                    }
+                }
+            }
+            items(chatMessages) { msg ->
+                // v3 Final v4.0 — real chat bubbles: your words right in
+                // pink, the AI's words left in white with a small pink dot.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = if (msg.role == "user") Arrangement.End else Arrangement.Start
+                ) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (msg.role == "user") PinkRosePrimary else PinkRoseSurface
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(0.85f)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = msg.text,
+                                color = if (msg.role == "user") androidx.compose.ui.graphics.Color.White else PinkRoseText,
+                                fontSize = 15.sp
+                            )
+                            if (msg.role == "ai") {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    // v3 Phase 4 fix #39 — hear this one reply.
+                                    IconButton(onClick = { onSpeakMessage(msg.text) }) {
+                                        Icon(
+                                            imageVector = Icons.Filled.VolumeUp,
+                                            contentDescription = "Hear this reply",
+                                            tint = PinkRosePrimary
+                                        )
+                                    }
+                                    // v3 Phase 4 fix #50 — preview code the AI wrote.
+                                    val html = extractHtmlCode(msg.text)
+                                    if (html != null) {
+                                        TextButton(onClick = { previewHtml = html }) {
+                                            Text("Preview")
+                                        }
                                     }
                                 }
                             }
@@ -250,18 +366,24 @@ fun AiChatScreen(
             }
             items(liveMessages) { msg ->
                 if (msg.role != "system") {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (msg.role == "user") PinkRoseSurfaceMuted else PinkRoseSurface
-                        ),
-                        shape = RoundedCornerShape(14.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (msg.role == "user") Arrangement.End else Arrangement.Start
                     ) {
-                        Text(
-                            text = (if (msg.role == "user") "You (live): " else "AI (live): ") + msg.text,
-                            color = PinkRoseText,
-                            fontSize = 15.sp,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (msg.role == "user") PinkRosePrimary else PinkRoseSurface
+                            ),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(0.85f)
+                        ) {
+                            Text(
+                                text = (if (msg.role == "user") "You (live): " else "AI (live): ") + msg.text,
+                                color = if (msg.role == "user") androidx.compose.ui.graphics.Color.White else PinkRoseText,
+                                fontSize = 15.sp,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
                     }
                 }
             }

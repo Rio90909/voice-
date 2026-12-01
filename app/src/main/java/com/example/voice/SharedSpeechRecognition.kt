@@ -39,6 +39,22 @@ object SharedSpeechRecognition {
     /** Receives final transcripts while the app is in the background (overlay service). */
     var backgroundTranscriptConsumer: ((String) -> Unit)? = null
 
+    /**
+     * v3 Final v4.0 — mic arbitration: true while the KEYBOARD's own voice
+     * dictation holds the mic. The keyboard creates its own SpeechRecognizer
+     * (it needs partial results + its own listener), so while it dictates,
+     * the shared controller must NOT start — Android allows one listener,
+     * and the two were stealing the mic from each other ("Didn't catch
+     * that" / voice access dying). The keyboard sets this before it starts
+     * and clears it when it stops; the overlay and live talk resume after.
+     */
+    private val _keyboardDictating = MutableStateFlow(false)
+    val keyboardDictating: StateFlow<Boolean> = _keyboardDictating.asStateFlow()
+
+    fun setKeyboardDictating(dictating: Boolean) {
+        _keyboardDictating.value = dictating
+    }
+
     /** Called after every listening session ends while the app is in the foreground. */
     var foregroundSessionEndHandler: ((String?) -> Unit)? = null
 

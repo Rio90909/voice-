@@ -65,6 +65,9 @@ class SpeechRecognitionController(
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
     fun startListening(languageTag: String = "en-US") {
+        // v3 Final v4.0 — never grab the mic while the keyboard is
+        // dictating with its own recognizer. One mic, one owner at a time.
+        if (SharedSpeechRecognition.keyboardDictating.value) return
         if (!isAvailable()) {
             _state.value = _state.value.copy(
                 isListening = false,

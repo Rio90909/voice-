@@ -126,6 +126,8 @@ data class VoicePilotUiState(
     val savedByokProviders: Set<String> = emptySet(),
     val byokTestResults: Map<String, ProviderTestResult> = emptyMap(),
     val testingProviderId: String? = null,
+    // v3 Final v4.0 — result of the "Test voice" button in Settings.
+    val voiceTestMessage: String? = null,
     val doctorReport: String? = null,
     // v3 Phase 2: AI chat history, translator result, agent tasks.
     val chatMessages: List<ChatMessage> = emptyList(),
@@ -923,6 +925,16 @@ class VoicePilotViewModel(
                 testingProviderId = null,
                 byokTestResults = updated
             )
+        }
+    }
+
+    // v3 Final v4.0 — "Test voice" in the Settings Voice card: speaks
+    // one line and reports which voice answered (Gemini or phone).
+    fun testGeminiVoice() {
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(voiceTestMessage = "Testing the Gemini voice…")
+            val result = withContext(Dispatchers.IO) { executor.testVoice() }
+            _uiState.value = _uiState.value.copy(voiceTestMessage = result)
         }
     }
 

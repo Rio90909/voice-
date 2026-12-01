@@ -10,7 +10,10 @@ import com.example.security.KeystoreCryptoManager
 import com.example.voice.EnglishGrammarFixer
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import android.graphics.BitmapFactory
+import android.util.Base64
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +33,14 @@ private const val TAG = "VoicePilotAiBrain"
 // v3 Phase 4 fix #42 — talk like Muse in a text chat: natural, warm, short.
 // Never like a robot, never like a raw prompt. This goes into every AI
 // prompt so the AI talks the same way in chat, in voice, and in the app.
-private const val NATURAL_TALK = "Talk like a friendly human assistant in a text chat — natural, warm, short, like Muse talking to Rio. Never sound like a robot or a raw instruction. Keep replies short unless he asks for more. Never repeat yourself or his words back."
+// v3 Final v4.0 — talk like a normal person texting a friend. Rio's
+// own words: "I want AI like hello how are you" — simple, warm, human.
+// The old prompt let the model answer with scores and JSON ("confidence":
+// 1.0), which is exactly what he does NOT want. So: never give scores,
+// ratings, marks, percentages, or numbers like 0.1 or 10/10. Never say
+// "subjective", never analyze feelings, never say "as an AI". No lists,
+// no headings, no bullet points unless he asks for them. Short, plain.
+private const val NATURAL_TALK = "Talk like a normal person texting a friend — simple, warm, human, like saying 'Hello, how are you?' Never sound like a robot or a raw instruction. Never give scores, ratings, marks, percentages, or numbers like 0.1 or 10/10. Never say 'subjective' or 'as an AI'. Never write lists or bullet points unless he asks. Keep replies short unless he asks for more. Never repeat yourself or his words back."
 
 // v3 Phase 4 fix #56 — models the user can pick in the AI text section.
 // The Direct key works with all of these; the picker in the app shows them.
@@ -38,7 +48,9 @@ val GEMINI_DIRECT_MODELS = listOf(
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
-    "gemini-2.5-pro"
+    "gemini-2.5-pro",
+    // v3 Final v4.0 — Rio asked for Gemini 3.5 Flash by name.
+    "gemini-3.5-flash"
 )
 
 enum class ByokProvider(
@@ -138,7 +150,7 @@ class VoicePilotAiBrain(private val context: Context) {
 
     private val decisionSchema = Schema.obj(
         properties = mapOf(
-            "reply" to Schema.string(description = "Short spoken answer capped at 40 words. Never list long suggestions."),
+            "reply" to Schema.string(description = "Short spoken answer capped at 40 words, in plain human words. Never a score or rating. Never list long suggestions."),
             "confidence" to Schema.double(description = "Confidence score from 0.0 to 1.0"),
             "suggestedAction" to Schema.enumeration(
                 values = listOf("answer", "tap", "open_app", "search_chrome", "search_facebook", "send_whatsapp", "remember", "clarify"),
@@ -329,6 +341,19 @@ class VoicePilotAiBrain(private val context: Context) {
     // v3 Phase 2 fix #22: AI chat with history — the brain answers with the
     // last few turns in context, so follow-ups ("and what about tomorrow?")
     // still make sense. Falls back to BYOK keys, then the offline brain.
+    // v3 Final v4.0 — the AI must NEVER show Rio raw JSON. The Firebase
+    // models answer in the decision-schema JSON shape, so strip it down to
+    // the plain "reply" words. If it is not JSON, it passes through as-is.
+    // This is what Rio saw on screen ("confidence": 1.0) and called the
+    // "one zero point one" answer — the greeting was hiding inside the JSON.
+    private fun cleanChatReply(text: String): String {
+        val clean = text.trim()
+            .removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        if (!clean.startsWith("{")) return clean
+        val json = runCatching { JSONObject(clean) }.getOrNull() ?: return clean
+        return json.optString("reply", "").trim().ifBlank { clean }
+    }
+
     suspend fun askChat(
         history: List<Pair<String, String>>,
         userMessage: String,
@@ -347,7 +372,7 @@ class VoicePilotAiBrain(private val context: Context) {
                 "${if (who == "user") "USER" else "ASSISTANT"}: $text"
             } + "\nUSER: $userMessage"
         )
-        if (directReply != null) return directReply
+        if (directReply != null) return cleanChatReply(directReply)
         val prompt = buildString {
             append(profilePromptBlock(persona, displayName)).append("\n")
             append("You are VoicePilot, a friendly AI assistant chatting with $displayName.\n")
@@ -358,12 +383,13 @@ class VoicePilotAiBrain(private val context: Context) {
         }
         return try {
             val response = withTimeout(45_000L) { fastModel.generateContent(prompt) }
-            response.text?.trim()?.takeIf { it.isNotBlank() } ?: offlineChatReply(userMessage)
+            cleanChatReply(response.text?.trim().orEmpty())
+                .ifBlank { offlineChatReply(userMessage) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Chat via Firebase AI failed, trying BYOK", e)
-            tryByokOrOfflineFallback(userMessage, e.localizedMessage ?: "AI unavailable").reply
+            cleanChatReply(tryByokOrOfflineFallback(userMessage, e.localizedMessage ?: "AI unavailable").reply)
         }
     }
 
@@ -701,9 +727,17 @@ class VoicePilotAiBrain(private val context: Context) {
     // arrives as base64 JPEG/PNG from the AI section's picture picker.
     suspend fun askAboutImage(base64Image: String, mimeType: String, question: String): String {
         if (!isOnline()) return "I need internet to look at this picture."
-        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
-        if (keys.isEmpty()) return "Add your Gemini key in Safety & Keys first, then I can look at pictures."
         val q = question.ifBlank { "What is in this picture? Describe it clearly in short plain words." }
+        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
+        // v3 Final v4.0 — if the saved key is gone (a new install can lose
+        // the Keystore keys), pictures still work through Firebase AI
+        // Logic — App Check enforcement is off, so it answers. The old
+        // code stopped dead here with "add your key first" even though the
+        // built-in service could have looked at the picture.
+        if (keys.isEmpty()) {
+            Log.w(TAG, "No Direct Gemini key found for pictures; using Firebase vision")
+            return firebaseVisionReply(base64Image, q)
+        }
         for (key in keys) {
             val reply = withContext(Dispatchers.IO) {
                 try {
@@ -766,9 +800,34 @@ class VoicePilotAiBrain(private val context: Context) {
                     null
                 }
             }
-            if (!reply.isNullOrBlank()) return reply
+            if (!reply.isNullOrBlank()) return cleanChatReply(reply)
         }
-        return "I could not read that picture right now. Try again when you are online."
+        // The Direct key did not answer — try the built-in service before
+        // giving up, so a picture question is never a dead end.
+        return firebaseVisionReply(base64Image, q)
+    }
+
+    // v3 Final v4.0 — look at a picture through Firebase AI Logic (the
+    // built-in service, no key needed). Plain words back, never JSON.
+    private suspend fun firebaseVisionReply(base64Image: String, question: String): String {
+        return try {
+            val bytes = Base64.decode(base64Image, Base64.DEFAULT)
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: return "I could not read that picture."
+            val response = withTimeout(45_000L) {
+                polishModel.generateContent(content {
+                    image(bitmap)
+                    text("$NATURAL_TALK\n$question")
+                })
+            }
+            cleanChatReply(response.text?.trim().orEmpty())
+                .ifBlank { "I could not read that picture right now." }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase vision failed", e)
+            "I could not read that picture right now. Try again when you are online."
+        }
     }
 
     /**

@@ -45,16 +45,30 @@ class GeminiVoice(private val context: Context) {
     var isSpeakingAiVoice: Boolean = false
         private set
 
+    // v3 Final v4.0 — the Gemini voice must actually WORK. The old code
+    // tried one single TTS model; if that model id is retired or rejects
+    // the key, every reply fell back to the phone voice and Rio heard the
+    // wrong voice. Now it tries the voice models one by one until one
+    // answers, then plays that. Wrong model ids fail fast (404), so this
+    // does not hang.
+    private val TTS_MODELS = listOf(
+        "gemini-2.5-flash-preview-tts",
+        "gemini-2.5-pro-preview-tts",
+        "gemini-3.5-flash-preview-tts"
+    )
+
     suspend fun speak(text: String): Boolean = withContext(Dispatchers.IO) {
         val clean = text.trim()
         if (clean.isBlank()) return@withContext false
         val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
         if (keys.isEmpty()) return@withContext false
         for (key in keys) {
-            val pcm = fetchPcm(key, clean)
-            if (pcm != null) {
-                playPcm(pcm)
-                return@withContext true
+            for (model in TTS_MODELS) {
+                val pcm = fetchPcm(key, clean, model)
+                if (pcm != null) {
+                    playPcm(pcm)
+                    return@withContext true
+                }
             }
             // Key rejected / rate-limited: try the next key (#21 rotation).
         }
@@ -71,7 +85,7 @@ class GeminiVoice(private val context: Context) {
         isSpeakingAiVoice = false
     }
 
-    private suspend fun fetchPcm(apiKey: String, text: String): ByteArray? =
+    private suspend fun fetchPcm(apiKey: String, text: String, model: String): ByteArray? =
         withContext(Dispatchers.IO) {
             try {
                 val bodyJson = JSONObject().apply {
@@ -94,12 +108,15 @@ class GeminiVoice(private val context: Context) {
                     })
                 }
                 val request = Request.Builder()
-                    .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent")
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
                     .header("x-goog-api-key", apiKey)
                     .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
                     .build()
                 httpClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) return@withContext null
+                    if (!resp.isSuccessful) {
+                        Log.w(TAG, "Gemini TTS model $model failed (HTTP ${resp.code})")
+                        return@withContext null
+                    }
                     val raw = resp.body?.string().orEmpty()
                     val data = JSONObject(raw)
                         .optJSONArray("candidates")?.optJSONObject(0)

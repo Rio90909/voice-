@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import com.example.voice.SharedSpeechRecognition
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -398,6 +399,24 @@ class VoiceInputMethodService : InputMethodService() {
                 statusText?.text = if (grammarFixEnabled) "Offline Grammar Fix ON" else "Grammar Fix OFF"
                 imeScope.launch { VoicePilotPreferences(applicationContext).setGrammarFixEnabled(grammarFixEnabled) }
                 renderToolbar()
+            }
+        )
+
+        // v3 Final v4.0 — visible delete-one-word button on the QWERTY
+        // keyboard, like the voice keyboard has ("⌫ Word"). Before, the
+        // only way was a hidden swipe-left on backspace, so Rio could not
+        // find it. One tap deletes the last word.
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "⌫ Word",
+                textColorOverride = themeStyle.accentTextColor
+            ) {
+                triggerHaptic()
+                deleteLastWord()
+                statusText?.text = "Deleted last word"
             }
         )
 
@@ -1164,6 +1183,12 @@ class VoiceInputMethodService : InputMethodService() {
         }
         stopVoiceInput()
 
+        // v3 Final v4.0 — mic arbitration: stop the shared voice-access
+        // listener and claim the mic FIRST, so the two never fight.
+        // The overlay and live talk stay quiet until dictation stops.
+        SharedSpeechRecognition.get(this).stopListening()
+        SharedSpeechRecognition.setKeyboardDictating(true)
+
         val sr = SpeechRecognizer.createSpeechRecognizer(this)
         speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
@@ -1235,6 +1260,8 @@ class VoiceInputMethodService : InputMethodService() {
         }
         speechRecognizer = null
         isListening = false
+        // v3 Final v4.0 — give the mic back: voice access resumes by itself.
+        SharedSpeechRecognition.setKeyboardDictating(false)
         updateVoiceUi()
     }
 

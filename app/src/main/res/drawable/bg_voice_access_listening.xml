@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v3 Final v4.0 — voice access button, listening: solid pink circle. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="#DB2777" />
+    <stroke
+        android:width="2dp"
+        android:color="#FFFFFF" />
+</shape>

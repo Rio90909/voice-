@@ -67,6 +67,11 @@ data class VoicePilotSettings(
     val voiceTypingMicEnabled: Boolean = false,
     val voiceTypingMicX: Int = -1,
     val voiceTypingMicY: Int = -1,
+    // v3 Final v4.0: the voice access button is its OWN floating button,
+    // separate from the voice-typing mic — its own place, movable alone.
+    // It shows while Always-Listening is on; tap pauses/resumes it.
+    val voiceAccessBtnX: Int = -1,
+    val voiceAccessBtnY: Int = -1,
     val reminders: List<ReminderItem> = emptyList(),
     val quickContacts: List<QuickContact> = emptyList()
 ) {
@@ -106,6 +111,8 @@ class VoicePilotPreferences(private val context: Context) {
         val VOICE_TYPING_MIC_ENABLED = booleanPreferencesKey("voice_typing_mic_enabled")
         val VOICE_TYPING_MIC_X = intPreferencesKey("voice_typing_mic_x")
         val VOICE_TYPING_MIC_Y = intPreferencesKey("voice_typing_mic_y")
+        val VOICE_ACCESS_BTN_X = intPreferencesKey("voice_access_btn_x")
+        val VOICE_ACCESS_BTN_Y = intPreferencesKey("voice_access_btn_y")
         val REMINDERS = stringPreferencesKey("reminders_serialized")
         val QUICK_CONTACTS = stringPreferencesKey("quick_contacts_serialized")
     }
@@ -141,6 +148,8 @@ class VoicePilotPreferences(private val context: Context) {
             voiceTypingMicEnabled = prefs[Keys.VOICE_TYPING_MIC_ENABLED] ?: false,
             voiceTypingMicX = prefs[Keys.VOICE_TYPING_MIC_X] ?: -1,
             voiceTypingMicY = prefs[Keys.VOICE_TYPING_MIC_Y] ?: -1,
+            voiceAccessBtnX = prefs[Keys.VOICE_ACCESS_BTN_X] ?: -1,
+            voiceAccessBtnY = prefs[Keys.VOICE_ACCESS_BTN_Y] ?: -1,
             reminders = decodeReminders(prefs[Keys.REMINDERS].orEmpty()),
             quickContacts = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
         )
@@ -227,6 +236,15 @@ class VoicePilotPreferences(private val context: Context) {
         context.voicePilotDataStore.edit { prefs ->
             prefs[Keys.VOICE_TYPING_MIC_X] = x
             prefs[Keys.VOICE_TYPING_MIC_Y] = y
+        }
+    }
+
+    // v3 Final v4.0 — the voice access button remembers its own place,
+    // separate from the voice-typing mic's place.
+    suspend fun setVoiceAccessBtnPosition(x: Int, y: Int) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.VOICE_ACCESS_BTN_X] = x
+            prefs[Keys.VOICE_ACCESS_BTN_Y] = y
         }
     }
 

@@ -94,7 +94,7 @@ import kotlinx.coroutines.launch
  * status line → big pink mic + "Tap to speak" → heard line → 3 switches →
  * "All set" green line OR only the unfinished setup steps → wide Doctor
  * button → ALL SECTIONS (12 tiles, 2 columns).
-
+ *
  * MUST stay scrollable (LazyColumn): the 12 sections do not fit on one
  * screen. Smooth, no lag — fixes #1–3 apply (no heavy work on this screen,
  * no per-frame recomposition).
@@ -240,6 +240,9 @@ fun SetupHomeScreen(
         isListening -> "Listening…"
         orbFace == OrbFaceState.THINKING -> "Thinking…"
         orbFace == OrbFaceState.OFFLINE -> "Moon mode — working on your phone, no internet"
+        // v3 Final v4.0 — honest status: when Always-Listening is off,
+        // the app is NOT listening, so do not say it is.
+        !settings.alwaysListeningEnabled -> "Ready — tap the mic to talk"
         else -> "Ready — listening for you"
     }
     val statusReady = permissions.micGranted && permissions.accessibilityEnabled

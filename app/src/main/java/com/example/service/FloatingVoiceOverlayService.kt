@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.graphics.Color
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -26,6 +27,7 @@ import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -122,6 +124,15 @@ class FloatingVoiceOverlayService : Service() {
     // Last saved mic-only position (-1 = never placed yet, use the default).
     private var micOnlyPosX = -1
     private var micOnlyPosY = -1
+    // v3 Final v4.0 — the voice access button is a SEPARATE floating
+    // button from the voice-typing mic: its own view, its own place, its
+    // own job (pause/resume voice access). The two never share one slot.
+    private var vaView: View? = null
+    private var vaButton: ImageButton? = null
+    private var vaPosX = -1
+    private var vaPosY = -1
+    private var voiceAccessPaused = false
+    private var alwaysListeningOn = false
     private var pendingConfirmation: PendingConfirmation? = null
     private var pulseAnimator: ValueAnimator? = null
     private var lastOrbListeningState: Boolean? = null
@@ -157,9 +168,19 @@ class FloatingVoiceOverlayService : Service() {
                 if (foreground) {
                     stopOrbPulse()
                     overlayView?.visibility = View.GONE
+                    vaView?.visibility = View.GONE
                 } else {
                     overlayView?.visibility = View.VISIBLE
+                    vaView?.visibility = View.VISIBLE
                 }
+            }
+        }
+
+        // v3 Final v4.0 — when the keyboard finishes dictating, voice
+        // access comes back on its own. One mic, one owner at a time.
+        serviceScope.launch {
+            SharedSpeechRecognition.keyboardDictating.collect { dictating ->
+                if (!dictating) maybeContinueAlwaysListening()
             }
         }
 
@@ -191,6 +212,7 @@ class FloatingVoiceOverlayService : Service() {
                         if (listeningNow) R.drawable.bg_keyboard_mic_listening
                         else R.drawable.bg_keyboard_mic_idle
                     )
+                    updateVaButtonVisual(listeningNow)
                     if (listeningNow) startOrbPulse() else stopOrbPulse()
                 }
                 // v3 fix #37: mic-only mode shows NO pill at all — the pulsing
@@ -235,6 +257,9 @@ class FloatingVoiceOverlayService : Service() {
             micOnlyMode = snapshot.voiceTypingMicEnabled
             micOnlyPosX = snapshot.voiceTypingMicX
             micOnlyPosY = snapshot.voiceTypingMicY
+            vaPosX = snapshot.voiceAccessBtnX
+            vaPosY = snapshot.voiceAccessBtnY
+            alwaysListeningOn = snapshot.alwaysListeningEnabled
             if (forceReattach) {
                 detachOverlay()
                 attachOverlayIfNeeded()
@@ -249,7 +274,9 @@ class FloatingVoiceOverlayService : Service() {
             aiBrain.directModel = snapshot.aiModel
             if (!micOnlyMode && snapshot.alwaysListeningEnabled &&
                 !speechController.state.value.isListening &&
-                !VoicePilotAccessibilityService.bankingPaused.value
+                !VoicePilotAccessibilityService.bankingPaused.value &&
+                !SharedSpeechRecognition.keyboardDictating.value &&
+                !voiceAccessPaused
             ) {
                 speechController.startListening(snapshot.speechLanguageTag)
             }
@@ -317,13 +344,128 @@ class FloatingVoiceOverlayService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayIfNeeded() {
-        if (overlayView != null) return
-        // v3 Phase 4 fix #47 — NO floating orb for voice access any more.
-        // Voice access just listens in the background, invisible, with no
-        // icon and no beep, like Voice Access. Only the tiny voice-typing
-        // mic (fix #37) ever shows, and only when that switch is on.
-        if (!micOnlyMode) return
-        attachMicOnlyIfNeeded()
+        // v3 Final v4.0 — TWO separate floating buttons, never one shared
+        // slot: the tiny voice-typing mic (fix #37) and the voice access
+        // button. Each has its own view, its own place, its own job, so
+        // they can never sit on top of each other or fight for the mic.
+        if (micOnlyMode) attachMicOnlyIfNeeded()
+        if (alwaysListeningOn) attachVoiceAccessIfNeeded()
+    }
+
+    /**
+     * v3 Final v4.0 — the voice access button: a small white circle with a
+     * pink ring and a pink mic (different from the solid pink typing mic,
+     * on purpose). It shows while Always-Listening is on. Tap pauses
+     * voice access, tap again resumes it. Drag it anywhere — its place is
+     * saved separately from the mic's place.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachVoiceAccessIfNeeded() {
+        if (vaView != null) return
+        val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_mic, null)
+        vaButton = view.findViewById(R.id.floating_mic_button)
+        vaButton?.contentDescription = "Voice access — tap to pause or resume"
+        updateVaButtonVisual(speechController.state.value.isListening)
+
+        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        // Default: right edge, a little ABOVE the mic's default spot, so
+        // the two buttons never overlap on first use.
+        val metrics = resources.displayMetrics
+        val defaultX = metrics.widthPixels - (72 * metrics.density).toInt()
+        val defaultY = (metrics.heightPixels * 0.62f).toInt() - (110 * metrics.density).toInt()
+        val startPosX = vaPosX.takeIf { it >= 0 } ?: defaultX
+        val startPosY = vaPosY.takeIf { it >= 0 } ?: defaultY
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = startPosX
+            y = startPosY
+        }
+
+        var startX = 0
+        var startY = 0
+        var touchStartX = 0f
+        var touchStartY = 0f
+        var moved = false
+
+        vaButton?.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x; startY = params.y
+                    touchStartX = event.rawX; touchStartY = event.rawY
+                    moved = false; true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchStartX).toInt()
+                    val dy = (event.rawY - touchStartY).toInt()
+                    if (abs(dx) > 14 || abs(dy) > 14) {
+                        moved = true
+                        params.x = startX + dx; params.y = startY + dy
+                        windowManager.updateViewLayout(view, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) {
+                        val finalX = params.x
+                        val finalY = params.y
+                        serviceScope.launch {
+                            preferences.setVoiceAccessBtnPosition(finalX, finalY)
+                        }
+                    } else {
+                        onVoiceAccessTapped()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        vaView = view
+        windowManager.addView(view, params)
+    }
+
+    private fun updateVaButtonVisual(listening: Boolean) {
+        val btn = vaButton ?: return
+        if (voiceAccessPaused) {
+            btn.setBackgroundResource(R.drawable.bg_voice_access_idle)
+            btn.setColorFilter(Color.parseColor("#9CA3AF"))
+        } else if (listening) {
+            btn.setBackgroundResource(R.drawable.bg_voice_access_listening)
+            btn.clearColorFilter()
+        } else {
+            btn.setBackgroundResource(R.drawable.bg_voice_access_idle)
+            btn.setColorFilter(Color.parseColor("#DB2777"))
+        }
+    }
+
+    private fun onVoiceAccessTapped() {
+        if (VoicePilotAccessibilityService.bankingPaused.value) {
+            Toast.makeText(this, "VoicePilot is paused on banking apps.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (voiceAccessPaused) {
+            voiceAccessPaused = false
+            Toast.makeText(this, "Voice access on — listening.", Toast.LENGTH_SHORT).show()
+            updateVaButtonVisual(speechController.state.value.isListening)
+            serviceScope.launch { maybeContinueAlwaysListening() }
+        } else {
+            voiceAccessPaused = true
+            speechController.stopListening()
+            updateVaButtonVisual(false)
+            Toast.makeText(this, "Voice access paused.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     /**
@@ -335,6 +477,7 @@ class FloatingVoiceOverlayService : Service() {
      */
     @SuppressLint("ClickableViewAccessibility")
     private fun attachMicOnlyIfNeeded() {
+        if (overlayView != null) return
         val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_mic, null)
         micButton = view.findViewById(R.id.floating_mic_button)
         statusPill = null
@@ -414,6 +557,9 @@ class FloatingVoiceOverlayService : Service() {
     private fun detachOverlay() {
         overlayView?.let { runCatching { windowManager.removeView(it) } }
         overlayView = null
+        vaView?.let { runCatching { windowManager.removeView(it) } }
+        vaView = null
+        vaButton = null
     }
 
     private fun onFloatingMicTapped() {
@@ -576,17 +722,25 @@ class FloatingVoiceOverlayService : Service() {
         // because always-listening is on. That keeps dictation continuous
         // across pauses without turning the mic into a command listener.
         if (micOnlyMode) {
-            if (micOnlyDictating && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value) {
+            if (micOnlyDictating && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value &&
+                !SharedSpeechRecognition.keyboardDictating.value
+            ) {
                 delay(1000L)
-                if (!speechController.state.value.isListening && _isRunning.value && micOnlyDictating) {
+                if (!speechController.state.value.isListening && _isRunning.value && micOnlyDictating &&
+                    !SharedSpeechRecognition.keyboardDictating.value
+                ) {
                     speechController.startListening(settings.speechLanguageTag)
                 }
             }
             return
         }
-        if (settings.alwaysListeningEnabled && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value) {
+        if (settings.alwaysListeningEnabled && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value &&
+            !SharedSpeechRecognition.keyboardDictating.value && !voiceAccessPaused
+        ) {
             delay(1000L)
-            if (!speechController.state.value.isListening && _isRunning.value && pendingConfirmation == null) {
+            if (!speechController.state.value.isListening && _isRunning.value && pendingConfirmation == null &&
+                !SharedSpeechRecognition.keyboardDictating.value && !voiceAccessPaused
+            ) {
                 speechController.startListening(settings.speechLanguageTag)
             }
         }

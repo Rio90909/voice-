@@ -405,6 +405,24 @@ class VoiceCommandExecutor(
         return true
     }
 
+    // v3 Final v4.0 — "Test voice" button: speaks one line and says
+    // which voice answered, so Rio can prove on his phone whether the
+    // Gemini voice works or the phone voice had to step in.
+    suspend fun testVoice(): String {
+        val settings = preferences.getSnapshot()
+        val testLine = "Hello, Rio, how are you?"
+        if (settings.aiVoiceEnabled) {
+            val spokeAi = runCatching { geminiVoice.speak(testLine) }.getOrDefault(false)
+            if (spokeAi) return "Gemini voice is working — you just heard it."
+        }
+        speakAloud(testLine)
+        return if (settings.aiVoiceEnabled) {
+            "That was the phone voice — the Gemini voice did not answer. Check your Gemini key in Safety & Keys."
+        } else {
+            "That was the phone voice — the Gemini voice is switched off."
+        }
+    }
+
     fun stopSpeaking() {
         geminiVoice.stop()
         tts?.stop()

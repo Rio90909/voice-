@@ -64,6 +64,7 @@ class LiveVoiceSession(
     val isAiSpeaking: StateFlow<Boolean> = _isAiSpeaking.asStateFlow()
 
     private var restartJob: Job? = null
+    private var resumeJob: Job? = null
     private var consecutiveErrors = 0
     private var answerJob: Job? = null
 
@@ -81,11 +82,24 @@ class LiveVoiceSession(
         scope.launch {
             speechController.startListening(preferences.getSnapshot().speechLanguageTag)
         }
+        // v3 Final v4.0 — when the keyboard finishes dictating, live talk
+        // comes back on its own. One mic, one owner at a time.
+        resumeJob?.cancel()
+        resumeJob = scope.launch {
+            SharedSpeechRecognition.keyboardDictating.collect { dictating ->
+                if (!dictating && _isLive.value &&
+                    !speechController.state.value.isListening && !_isAiSpeaking.value
+                ) {
+                    speechController.startListening(preferences.getSnapshot().speechLanguageTag)
+                }
+            }
+        }
     }
 
     fun stop() {
         _isLive.value = false
         restartJob?.cancel()
+        resumeJob?.cancel()
         answerJob?.cancel()
         interrupt()
         SharedSpeechRecognition.foregroundTranscriptConsumer = null
@@ -139,8 +153,11 @@ class LiveVoiceSession(
                 }
                 _isAiSpeaking.value = false
             }
-            // Listen again for the next turn.
-            if (_isLive.value && !speechController.state.value.isListening) {
+            // Listen again for the next turn — unless the keyboard is
+            // dictating; live talk resumes by itself after that.
+            if (_isLive.value && !speechController.state.value.isListening &&
+                !SharedSpeechRecognition.keyboardDictating.value
+            ) {
                 delay(400L)
                 speechController.startListening(settings.speechLanguageTag)
             }
@@ -160,7 +177,9 @@ class LiveVoiceSession(
         restartJob = scope.launch {
             delay(backoff)
             if (!_isLive.value) return@launch
-            if (!speechController.state.value.isListening && !_isAiSpeaking.value) {
+            if (!speechController.state.value.isListening && !_isAiSpeaking.value &&
+                !SharedSpeechRecognition.keyboardDictating.value
+            ) {
                 speechController.startListening(preferences.getSnapshot().speechLanguageTag)
             }
         }

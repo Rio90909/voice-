@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -69,6 +70,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.firebase.ByokProvider
 import com.example.firebase.ScheduledMessageDoc
 import com.example.firebase.UserPersonaProfile
 import com.example.firebase.VaultNoteDoc
@@ -338,20 +340,32 @@ private fun VoicePilotAuthenticatedApp(
                                         contentDescription = stringResource(item.labelRes)
                                     )
                                 },
-                                label = { Text(stringResource(item.labelRes)) },
+                                // v3 Final v4.0 — labels never wrap mid-word ("Settin gs").
+                                label = {
+                                    Text(
+                                        stringResource(item.labelRes),
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                },
                                 modifier = Modifier.testTag("nav_${item.tab.routeKey}")
                             )
                         }
                     }
                 }
             },
+            // v3 Final v4.0 — NO big mic button on the AI page: it sat
+            // on top of the chat input and covered the picture button and
+            // the send arrow. The AI page has its own mic in the input row.
             floatingActionButton = {
-                VoicePulseOrbButton(
-                    isListening = speechState.isListening,
-                    isVerifyingOwner = uiState.isVerifyingOwner,
-                    amplitude = if (uiState.isVerifyingOwner) uiState.ownerVerifyAmplitude else speechState.rmsNormalized,
-                    onClick = startVoiceCommandWithPermission
-                )
+                if (uiState.activeTab != VoicePilotTab.AI_CHAT) {
+                    VoicePulseOrbButton(
+                        isListening = speechState.isListening,
+                        isVerifyingOwner = uiState.isVerifyingOwner,
+                        amplitude = if (uiState.isVerifyingOwner) uiState.ownerVerifyAmplitude else speechState.rmsNormalized,
+                        onClick = startVoiceCommandWithPermission
+                    )
+                }
             }
         ) { innerPadding ->
             Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
@@ -369,7 +383,14 @@ private fun VoicePilotAuthenticatedApp(
                                         contentDescription = stringResource(item.labelRes)
                                     )
                                 },
-                                label = { Text(stringResource(item.labelRes)) },
+                                // v3 Final v4.0 — labels never wrap mid-word.
+                                label = {
+                                    Text(
+                                        stringResource(item.labelRes),
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                },
                                 modifier = Modifier.testTag("rail_${item.tab.routeKey}")
                             )
                         }
@@ -538,7 +559,8 @@ private fun VoicePilotAuthenticatedApp(
                                     onAskAboutImage = viewModel::askAboutImage,
                                     onOpenMemory = { viewModel.selectTab(VoicePilotTab.MEMORY_VAULT) },
                                     onOpenTranslator = { viewModel.selectTab(VoicePilotTab.TRANSLATOR) },
-                                    onOpenTasks = { viewModel.selectTab(VoicePilotTab.TASKS) }
+                                    onOpenTasks = { viewModel.selectTab(VoicePilotTab.TASKS) },
+                                    hasGeminiKey = ByokProvider.GEMINI_DIRECT.id in uiState.savedByokProviders
                                 )
 
                                 VoicePilotTab.TRANSLATOR -> TranslatorScreen(
@@ -585,6 +607,8 @@ private fun VoicePilotAuthenticatedApp(
                                     onSetSafetyLevel = viewModel::setSafetyLevel,
                                     onSaveByokKey = viewModel::saveByokKey,
                                     onTestProvider = viewModel::testProviderConnection,
+                                    voiceTestMessage = uiState.voiceTestMessage,
+                                    onTestVoice = viewModel::testGeminiVoice,
                                     onSignOut = {
                                         scope.launch { signOutUser(context) }
                                     }
