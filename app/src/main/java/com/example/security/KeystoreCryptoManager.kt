@@ -68,6 +68,56 @@ object KeystoreCryptoManager {
         }
     }
 
+    // v3 Phase 2 fix #21: up to 10 keys per provider, auto-rotation.
+    // Slot 0 is the original single-key slot, so existing saved keys keep
+    // working unchanged. New keys go to the first free slot (0..9).
+    const val MAX_KEYS_PER_PROVIDER = 10
+
+    fun loadProviderKeys(context: Context, providerId: String): List<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val out = mutableListOf<String>()
+        for (i in 0 until MAX_KEYS_PER_PROVIDER) {
+            val ct = prefs.getString("${providerId}_${i}_ct", null) ?: continue
+            val iv = prefs.getString("${providerId}_${i}_iv", null) ?: continue
+            decrypt(ct, iv)?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        }
+        // Back-compat: the old single-key slot is slot 0's legacy name.
+        if (out.isEmpty()) {
+            loadProviderKey(context, providerId)?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun saveProviderKeyAt(context: Context, providerId: String, slot: Int, rawApiKey: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val s = slot.coerceIn(0, MAX_KEYS_PER_PROVIDER - 1)
+        if (rawApiKey.isBlank()) {
+            prefs.edit().remove("${providerId}_${s}_ct").remove("${providerId}_${s}_iv").apply()
+            return
+        }
+        val enc = encrypt(rawApiKey.trim())
+        prefs.edit().putString("${providerId}_${s}_ct", enc.ciphertextB64)
+            .putString("${providerId}_${s}_iv", enc.ivB64).apply()
+    }
+
+    fun addProviderKey(context: Context, providerId: String, rawApiKey: String): Int {
+        if (rawApiKey.isBlank()) return -1
+        val existing = loadProviderKeys(context, providerId)
+        if (existing.any { it == rawApiKey.trim() }) return existing.indexOf(rawApiKey.trim())
+        for (i in 0 until MAX_KEYS_PER_PROVIDER) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getString("${providerId}_${i}_ct", null).isNullOrBlank()) {
+                saveProviderKeyAt(context, providerId, i, rawApiKey)
+                return i
+            }
+        }
+        return -1 // all 10 slots full
+    }
+
+    fun deleteProviderKeyAt(context: Context, providerId: String, slot: Int) {
+        saveProviderKeyAt(context, providerId, slot, "")
+    }
+
     fun saveProviderKey(context: Context, providerId: String, rawApiKey: String) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (rawApiKey.isBlank()) {
