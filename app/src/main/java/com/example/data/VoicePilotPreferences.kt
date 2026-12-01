@@ -38,14 +38,15 @@ data class VoicePilotSettings(
     val ownerPassphrase: String = "",
     val grammarFixEnabled: Boolean = true,
     val incognitoKeyboard: Boolean = false,
-    val keyboardTheme: String = "cobalt",
+    val keyboardTheme: String = "pink_rose",
     val keyboardSentenceMode: String = "NATURAL",
     val keyboardHapticsEnabled: Boolean = true,
+    val autoTranslateEnabled: Boolean = false,
     val speakFeedbackEnabled: Boolean = true,
     val alwaysListeningEnabled: Boolean = false,
     val drivingModeEnabled: Boolean = false,
     val offlineOnlyMode: Boolean = false,
-    val speechLanguageTag: String = "auto",
+    val speechLanguageTag: String = "en-US",
     val speechRate: Float = 1.0f,
     val reminders: List<ReminderItem> = emptyList(),
     val quickContacts: List<QuickContact> = emptyList()
@@ -67,6 +68,7 @@ class VoicePilotPreferences(private val context: Context) {
         val KEYBOARD_THEME = stringPreferencesKey("keyboard_theme")
         val KEYBOARD_SENTENCE_MODE = stringPreferencesKey("keyboard_sentence_mode")
         val KEYBOARD_HAPTICS = booleanPreferencesKey("keyboard_haptics_enabled")
+        val AUTO_TRANSLATE = booleanPreferencesKey("auto_translate_enabled")
         val SPEAK_FEEDBACK_ENABLED = booleanPreferencesKey("speak_feedback_enabled")
         val ALWAYS_LISTENING = booleanPreferencesKey("always_listening_enabled")
         val DRIVING_MODE = booleanPreferencesKey("driving_mode_enabled")
@@ -86,14 +88,15 @@ class VoicePilotPreferences(private val context: Context) {
             ownerPassphrase = prefs[Keys.OWNER_PASSPHRASE].orEmpty(),
             grammarFixEnabled = prefs[Keys.GRAMMAR_FIX_ENABLED] ?: true,
             incognitoKeyboard = prefs[Keys.INCOGNITO_KEYBOARD] ?: false,
-            keyboardTheme = prefs[Keys.KEYBOARD_THEME] ?: "cobalt",
+            keyboardTheme = prefs[Keys.KEYBOARD_THEME] ?: "pink_rose",
             keyboardSentenceMode = prefs[Keys.KEYBOARD_SENTENCE_MODE] ?: "NATURAL",
             keyboardHapticsEnabled = prefs[Keys.KEYBOARD_HAPTICS] ?: true,
+            autoTranslateEnabled = prefs[Keys.AUTO_TRANSLATE] ?: false,
             speakFeedbackEnabled = prefs[Keys.SPEAK_FEEDBACK_ENABLED] ?: true,
             alwaysListeningEnabled = prefs[Keys.ALWAYS_LISTENING] ?: false,
             drivingModeEnabled = prefs[Keys.DRIVING_MODE] ?: false,
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY_MODE] ?: false,
-            speechLanguageTag = prefs[Keys.SPEECH_LANGUAGE_TAG] ?: "auto",
+            speechLanguageTag = prefs[Keys.SPEECH_LANGUAGE_TAG] ?: "en-US",
             speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
             reminders = decodeReminders(prefs[Keys.REMINDERS].orEmpty()),
             quickContacts = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
@@ -165,7 +168,11 @@ class VoicePilotPreferences(private val context: Context) {
     }
 
     suspend fun setSpeechLanguageTag(tag: String) {
-        context.voicePilotDataStore.edit { prefs -> prefs[Keys.SPEECH_LANGUAGE_TAG] = tag.ifBlank { "auto" } }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.SPEECH_LANGUAGE_TAG] = tag.ifBlank { "en-US" } }
+    }
+
+    suspend fun setAutoTranslateEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.AUTO_TRANSLATE] = enabled }
     }
 
     suspend fun setSpeechRate(rate: Float) {
