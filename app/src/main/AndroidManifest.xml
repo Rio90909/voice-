@@ -110,9 +110,6 @@
             <intent-filter>
                 <action android:name="android.service.voice.VoiceInteractionService" />
             </intent-filter>
-            <meta-data
-                android:name="android.service.voice"
-                android:resource="@xml/voice_interaction_service" />
         </service>
 
         <!-- Session service for the default assistant (creates VoiceAssistantSession). -->
