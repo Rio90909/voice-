@@ -136,9 +136,8 @@ class FloatingVoiceOverlayService : Service() {
         preferences = VoicePilotPreferences(applicationContext)
         executor = VoiceCommandExecutor(applicationContext, preferences)
         aiBrain = VoicePilotAiBrain(applicationContext)
-        // Gemini review fix — the overlay has its own AI brain; keep its
-        // model on the one Rio picked in the AI section, like the app does.
-        aiBrain.directModel = preferences.getSnapshot().aiModel
+        // The model sync lives in onStartCommand (it runs on every start);
+        // onCreate cannot read preferences because getSnapshot() is suspend.
         // v3 fix #5: ONE shared recognizer for the whole app — the orb and the app
         // never fight for the mic any more. This service is the background consumer.
         speechController = SharedSpeechRecognition.get(applicationContext)
