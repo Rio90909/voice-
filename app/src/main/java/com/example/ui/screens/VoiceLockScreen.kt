@@ -3,6 +3,8 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,9 +18,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
@@ -29,63 +35,69 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.VoicePilotSettings
+import com.example.firebase.ByokProvider
+import com.example.firebase.ProviderTestResult
+import com.example.firebase.UserPersonaProfile
+import com.example.security.SafetyLevel
 import com.example.ui.theme.ListeningCoral
 import com.example.ui.theme.SignalMint
 import com.example.voice.OwnerVoiceProfileEngine
 import com.example.voice.VoiceVerificationResult
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceLockScreen(
     settings: VoicePilotSettings,
+    persona: UserPersonaProfile,
+    userEmail: String,
     micGranted: Boolean,
     isEnrollingSample: Boolean,
     isVerifyingOwner: Boolean,
     amplitude: Float,
     enrollmentMessage: String?,
     lastVerification: VoiceVerificationResult?,
+    savedByokProviders: Set<String>,
+    byokTestResults: Map<String, ProviderTestResult>,
+    testingProviderId: String?,
     onRequestMic: () -> Unit,
     onRecordEnrollmentSample: () -> Unit,
     onTestVerification: () -> Unit,
     onResetProfile: () -> Unit,
     onToggleOwnerLock: (Boolean) -> Unit,
     onSetThreshold: (Float) -> Unit,
-    onToggleSpeakFeedback: (Boolean) -> Unit
+    onToggleSpeakFeedback: (Boolean) -> Unit,
+    onSetSafetyLevel: (SafetyLevel) -> Unit,
+    onSaveByokKey: (ByokProvider, String) -> Unit,
+    onTestProvider: (ByokProvider) -> Unit,
+    onSignOut: () -> Unit
 ) {
     val listState = rememberLazyListState()
     RegisterVoiceScrollable(listState)
 
+    var selectedProvider by remember { mutableStateOf(ByokProvider.GEMINI_AI_LOGIC) }
+    var byokKeyInput by remember { mutableStateOf("") }
+
     RegisterReadableText(
         key = "voice_lock_summary",
         order = 1,
-        text = "Owner Voice Lock screen. Voiceprint enrollment is ${settings.ownerSampleCount} of 3 samples. " +
-            "Owner-only listening lock is currently ${if (settings.ownerLockEnabled) "enabled" else "disabled"}."
-    )
-
-    RegisterVoiceTarget(
-        id = "owner_record_sample",
-        label = "Record Voice Sample",
-        aliases = listOf("record sample", "enroll voice"),
-        onClick = {
-            if (micGranted) onRecordEnrollmentSample() else onRequestMic()
-        }
-    )
-    RegisterVoiceTarget(
-        id = "owner_test_voice",
-        label = "Test My Voice",
-        aliases = listOf("verify voice", "test voice"),
-        onClick = {
-            if (micGranted) onTestVerification() else onRequestMic()
-        }
+        text = "Safety and Voice Lock. Owner lock is ${if (settings.ownerLockEnabled) "on" else "off"}. " +
+            "Safety level is ${persona.safetyLevel}. Banking apps and passwords are blocked forever."
     )
 
     LazyColumn(
@@ -94,108 +106,48 @@ fun VoiceLockScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        // Header Status Card
+        // 1. 3 Safety Levels + Hardline Banking & Password Guard
         item {
+            val activeSafety = runCatching { SafetyLevel.valueOf(persona.safetyLevel) }.getOrDefault(SafetyLevel.MEDIUM)
             Card(
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(
-                    width = 1.5.dp,
-                    color = if (settings.ownerLockEnabled && settings.isOwnerEnrolled) {
-                        SignalMint
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant
-                    }
-                )
+                border = BorderStroke(1.5.dp, SignalMint)
             ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(18.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = null,
-                                tint = if (settings.isOwnerEnrolled && settings.ownerLockEnabled) SignalMint else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(28.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text("Owner-Only Voice Lock", style = MaterialTheme.typography.titleLarge)
-                                Text(
-                                    text = "100% on-device acoustic voiceprint",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Icon(Icons.Default.Security, contentDescription = null, tint = SignalMint)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Safety Guard & Banking Shield", style = MaterialTheme.typography.titleLarge)
                         }
-                        StatusPillBadge(
-                            text = if (settings.isOwnerEnrolled) "Enrolled 3/3" else "${settings.ownerSampleCount}/3 Samples",
-                            isPositive = settings.isOwnerEnrolled
-                        )
+                        StatusPillBadge("HARDLINE ON", isPositive = true)
                     }
-
                     Text(
-                        text = "VoicePilot analyzes your vocal pitch and 12 Mel frequency bands directly on your phone. When Owner Lock is ON, commands from other people's voices are ignored.",
+                        "Banking & finance apps are blocked forever. Passwords are refused at the action layer. OTP codes are never spoken aloud. WhatsApp never auto-sends.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-
-                    AcousticWaveformBars(
-                        amplitude = amplitude,
-                        active = isEnrollingSample || isVerifyingOwner
-                    )
-
-                    if (!enrollmentMessage.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        ) {
-                            Text(
-                                text = enrollmentMessage,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SafetyLevel.entries.forEach { lvl ->
+                            val lbl = when (lvl) {
+                                SafetyLevel.LOW -> "Low (Small free)"
+                                SafetyLevel.MEDIUM -> "Medium (Asks)"
+                                SafetyLevel.HIGH -> "High (Strict)"
+                            }
+                            FilterChip(
+                                selected = activeSafety == lvl,
+                                onClick = { onSetSafetyLevel(lvl) },
+                                label = { Text(lbl) },
+                                modifier = Modifier.testTag("safety_level_${lvl.name.lowercase()}")
                             )
                         }
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Listen Only to Owner's Voice", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                if (settings.isOwnerEnrolled) {
-                                    "Verifies your acoustic voiceprint before accepting voice commands."
-                                } else {
-                                    "Complete 3 voice samples below to activate."
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = settings.ownerLockEnabled,
-                            enabled = settings.isOwnerEnrolled,
-                            onCheckedChange = onToggleOwnerLock,
-                            modifier = Modifier.testTag("owner_lock_master_switch")
-                        )
                     }
                 }
             }
         }
 
-        // Enrollment Card
+        // 2. Owner-Only Voice Lock (Learn-My-Voice)
         item {
             val nextIdx = settings.ownerSampleCount.coerceIn(0, 2)
             val currentPrompt = OwnerVoiceProfileEngine.enrollmentPrompts[nextIdx]
@@ -205,216 +157,227 @@ fun VoiceLockScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(18.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Step-by-Step Voice Enrollment", style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            text = "${settings.ownerSampleCount} / 3",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Owner-Only Voice Lock", style = MaterialTheme.typography.titleLarge)
+                        }
+                        StatusPillBadge(
+                            text = if (settings.isOwnerEnrolled) "3/3 Enrolled" else "${settings.ownerSampleCount}/3",
+                            isPositive = settings.isOwnerEnrolled
+                        )
+                    }
+
+                    AcousticWaveformBars(amplitude = amplitude, active = isEnrollingSample || isVerifyingOwner)
+
+                    if (!enrollmentMessage.isNullOrBlank()) {
+                        Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                            Text(enrollmentMessage, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.fillMaxWidth().padding(12.dp))
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Listen Only to Owner's Voice", style = MaterialTheme.typography.titleMedium)
+                            Text("Blocks TV and background voices.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = settings.ownerLockEnabled,
+                            enabled = settings.isOwnerEnrolled,
+                            onCheckedChange = onToggleOwnerLock,
+                            modifier = Modifier.testTag("owner_lock_master_switch")
                         )
                     }
 
                     LinearProgressIndicator(
                         progress = { (settings.ownerSampleCount / 3f).coerceIn(0f, 1f) },
                         color = SignalMint,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
+                        modifier = Modifier.fillMaxWidth().height(8.dp)
                     )
 
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                    Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
                             Text(
-                                text = if (settings.isOwnerEnrolled) "ENROLLMENT COMPLETE" else "READ ALOUD (PHRASE ${nextIdx + 1} OF 3)",
+                                text = if (settings.isOwnerEnrolled) "ENROLLMENT COMPLETE" else "READ ALOUD (PHRASE ${nextIdx + 1}/3)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "\"$currentPrompt\"",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            Spacer(Modifier.height(4.dp))
+                            Text("\"$currentPrompt\"", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { if (micGranted) onRecordEnrollmentSample() else onRequestMic() },
+                            enabled = !isEnrollingSample && !isVerifyingOwner,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("enroll_sample_button")
+                        ) {
+                            Icon(Icons.Default.Mic, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isEnrollingSample) "Recording…" else if (settings.isOwnerEnrolled) "Refine Voice" else "Record ${nextIdx + 1}/3")
+                        }
+                        Button(
+                            onClick = { if (micGranted) onTestVerification() else onRequestMic() },
+                            enabled = settings.isOwnerEnrolled && !isVerifyingOwner && !isEnrollingSample,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.height(48.dp).testTag("test_owner_voice_button")
+                        ) {
+                            Icon(Icons.Default.VerifiedUser, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Test")
+                        }
+                        if (settings.ownerSampleCount > 0) {
+                            OutlinedButton(onClick = onResetProfile, shape = RoundedCornerShape(14.dp), modifier = Modifier.height(48.dp).testTag("reset_voice_profile_button")) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Reset voice profile")
+                            }
+                        }
+                    }
+
+                    if (lastVerification != null) {
+                        val accent = if (lastVerification.isOwner) SignalMint else ListeningCoral
+                        Text(
+                            text = "${if (lastVerification.isOwner) "OWNER VERIFIED" else "IGNORED"} • ${(lastVerification.similarityScore * 100).toInt()}% match",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = accent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Fingerprint, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        FilterChip(
+                            selected = settings.ownerThreshold < 0.77f,
+                            onClick = { onSetThreshold(0.72f) },
+                            label = { Text("Standard (72%)") }
+                        )
+                        FilterChip(
+                            selected = settings.ownerThreshold >= 0.77f,
+                            onClick = { onSetThreshold(0.82f) },
+                            label = { Text("Strict (82%)") }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Gemini AI Logic + Encrypted BYOK Providers & "Test Connection"
+        item {
+            val testResult = byokTestResults[selectedProvider.id]
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("AI Brain & Bring-Your-Own Key", style = MaterialTheme.typography.titleLarge)
+                    }
+                    Text(
+                        "Gemini runs securely via Firebase AI Logic (no raw API key in APK). Optionally add encrypted failover keys for OpenAI, OpenRouter, Groq, or Hugging Face.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ByokProvider.entries.forEach { provider ->
+                            val hasKey = provider == ByokProvider.GEMINI_AI_LOGIC || savedByokProviders.contains(provider.id)
+                            FilterChip(
+                                selected = selectedProvider == provider,
+                                onClick = {
+                                    selectedProvider = provider
+                                    byokKeyInput = ""
+                                },
+                                label = { Text(if (hasKey) "${provider.id.uppercase()} ✓" else provider.id.uppercase()) },
+                                modifier = Modifier.testTag("byok_chip_${provider.id}")
                             )
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = {
-                                if (micGranted) onRecordEnrollmentSample() else onRequestMic()
-                            },
-                            enabled = !isEnrollingSample && !isVerifyingOwner,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp)
-                                .testTag("enroll_sample_button")
-                        ) {
-                            Icon(Icons.Default.Mic, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                when {
-                                    !micGranted -> "Allow Mic First"
-                                    isEnrollingSample -> "Recording (2.7s)…"
-                                    settings.isOwnerEnrolled -> "Refine Sample"
-                                    else -> "Record Sample ${nextIdx + 1}/3"
-                                }
-                            )
-                        }
+                    Text(selectedProvider.displayName, style = MaterialTheme.typography.titleMedium)
 
-                        if (settings.ownerSampleCount > 0) {
-                            OutlinedButton(
-                                onClick = onResetProfile,
+                    if (selectedProvider != ByokProvider.GEMINI_AI_LOGIC) {
+                        OutlinedTextField(
+                            value = byokKeyInput,
+                            onValueChange = { byokKeyInput = it },
+                            label = { Text("Paste ${selectedProvider.displayName} API Key (encrypted on phone)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("byok_key_input")
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (selectedProvider != ByokProvider.GEMINI_AI_LOGIC) {
+                            Button(
+                                onClick = {
+                                    onSaveByokKey(selectedProvider, byokKeyInput)
+                                    byokKeyInput = ""
+                                },
                                 shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .height(50.dp)
-                                    .testTag("reset_voice_profile_button")
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("save_byok_button")
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Reset owner voice profile")
+                                Text(if (byokKeyInput.isBlank() && savedByokProviders.contains(selectedProvider.id)) "Clear Key" else "Encrypt & Save")
                             }
+                        }
+                        OutlinedButton(
+                            onClick = { onTestProvider(selectedProvider) },
+                            enabled = testingProviderId == null,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("test_connection_button")
+                        ) {
+                            Icon(Icons.Default.NetworkCheck, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (testingProviderId == selectedProvider.id) "Testing…" else "Test Connection")
+                        }
+                    }
+
+                    if (testResult != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, if (testResult.success) SignalMint else ListeningCoral)
+                        ) {
+                            Text(
+                                text = testResult.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (testResult.success) SignalMint else ListeningCoral,
+                                modifier = Modifier.fillMaxWidth().padding(10.dp)
+                            )
                         }
                     }
                 }
             }
         }
 
-        // Live Verification Tester & Strictness
+        // 4. Account & Sign Out
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(18.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().padding(16.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Fingerprint,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Live Speaker Verification Test", style = MaterialTheme.typography.titleLarge)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Signed-In Account", style = MaterialTheme.typography.titleMedium)
+                        Text(userEmail.ifBlank { "Google Account" }, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-
-                    Text(
-                        text = "Test whether your voice passes the lock — or have someone else speak to confirm VoicePilot ignores them.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Button(
-                        onClick = {
-                            if (micGranted) onTestVerification() else onRequestMic()
-                        },
-                        enabled = settings.isOwnerEnrolled && !isVerifyingOwner && !isEnrollingSample,
+                    OutlinedButton(
+                        onClick = onSignOut,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("test_owner_voice_button")
+                        modifier = Modifier.height(48.dp).testTag("sign_out_button")
                     ) {
-                        Icon(Icons.Default.VerifiedUser, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (isVerifyingOwner) "Analyzing Speaker…" else "Test My Voice Now")
-                    }
-
-                    if (lastVerification != null) {
-                        val accent = if (lastVerification.isOwner) SignalMint else ListeningCoral
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            border = BorderStroke(1.5.dp, accent)
-                        ) {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp)
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = if (lastVerification.isOwner) "OWNER VERIFIED" else "IGNORED — NOT OWNER",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = accent,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = "${(lastVerification.similarityScore * 100).toInt()}% match",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = accent
-                                    )
-                                }
-                                if (lastVerification.estimatedPitchHz > 0f) {
-                                    Text(
-                                        text = "Detected vocal pitch: ${lastVerification.estimatedPitchHz.toInt()} Hz • Lock threshold: ${(lastVerification.threshold * 100).toInt()}%",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Strictness selector
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Match Strictness:",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        FilterChip(
-                            selected = settings.ownerThreshold < 0.77f,
-                            onClick = { onSetThreshold(0.72f) },
-                            label = { Text("Standard (72%)") },
-                            modifier = Modifier.testTag("threshold_standard_chip")
-                        )
-                        FilterChip(
-                            selected = settings.ownerThreshold >= 0.77f,
-                            onClick = { onSetThreshold(0.82f) },
-                            label = { Text("Strict (82%)") },
-                            modifier = Modifier.testTag("threshold_strict_chip")
-                        )
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Spoken Confirmation Feedback", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Read short English confirmations aloud after voice actions.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = settings.speakFeedbackEnabled,
-                            onCheckedChange = onToggleSpeakFeedback,
-                            modifier = Modifier.testTag("speak_feedback_switch")
-                        )
+                        Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sign Out")
                     }
                 }
             }

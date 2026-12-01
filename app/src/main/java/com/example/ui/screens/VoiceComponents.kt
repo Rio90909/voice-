@@ -161,7 +161,7 @@ fun VoicePulseOrbButton(
         modifier = Modifier
             .size(size + 20.dp)
             .semantics {
-                contentDescription = if (active) "Stop voice listening" else "Start English voice listening"
+                contentDescription = if (active) "Stop voice listening" else "Start voice listening"
             }
     ) {
         if (active) {
@@ -295,7 +295,7 @@ fun LiveVoiceFeedbackBanner(
                 Column(modifier = Modifier.weight(1f)) {
                     val headline = when {
                         isVerifyingOwner -> "Checking owner voiceprint…"
-                        speechState.isListening -> "Listening (English only)"
+                        speechState.isListening -> "Listening (${speechState.activeLanguageLabel})"
                         isSpeaking -> "Reading Aloud"
                         speechState.lastError != null -> "Voice Input"
                         lastOutcome != null -> lastOutcome.title
@@ -304,7 +304,7 @@ fun LiveVoiceFeedbackBanner(
                     val detail = when {
                         isVerifyingOwner -> "Speak briefly so VoicePilot can confirm it is you."
                         speechState.isListening -> speechState.partialText.ifBlank {
-                            "Say \"open Chrome\", \"tap Messages\", \"brightness up\", or \"read screen\""
+                            "Say \"show grid\", \"open YouTube\", \"increase everything\", \"neeche jao\", or \"roshni barhao\""
                         }
                         speechState.lastError != null -> speechState.lastError
                         lastOutcome != null -> buildString {

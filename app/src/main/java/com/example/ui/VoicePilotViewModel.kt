@@ -1,37 +1,79 @@
 package com.example.ui
 
-import android.app.Application
+import android.content.Context
 import android.net.Uri
-import androidx.lifecycle.AndroidViewModel
+import android.util.Log
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.accessibility.OverlayGuideMode
+import com.example.accessibility.ScreenButtonNode
+import com.example.accessibility.VoicePilotAccessibilityService
 import com.example.data.VoicePilotPreferences
 import com.example.data.VoicePilotSettings
+import com.example.firebase.ByokProvider
+import com.example.firebase.ProviderTestResult
+import com.example.firebase.ScheduledMessageDoc
+import com.example.firebase.UserPersonaProfile
+import com.example.firebase.VaultNoteDoc
+import com.example.firebase.VoiceMemoryItem
+import com.example.firebase.VoicePilotAiBrain
+import com.example.firebase.VoicePilotCloudRepository
+import com.example.firebase.VoiceScript
+import com.example.security.KeystoreCryptoManager
+import com.example.security.PendingConfirmation
+import com.example.security.SafetyLevel
+import com.example.security.SafetyRunner
 import com.example.service.FloatingVoiceOverlayService
+import com.example.voice.AudiobookEngine
 import com.example.voice.CommandExecutionOutcome
 import com.example.voice.EnglishGrammarFixer
 import com.example.voice.GrammarFixResult
+import com.example.voice.HumDetectorEngine
+import com.example.voice.HumGesture
 import com.example.voice.InAppScreenRegistry
+import com.example.voice.LoadedAudiobook
+import com.example.voice.OfflineTone
+import com.example.voice.OfflineToneShifter
 import com.example.voice.OwnerVoiceProfileEngine
+import com.example.voice.ScrollDirection
+import com.example.voice.SentenceMode
 import com.example.voice.SpeechRecognitionController
 import com.example.voice.SpeechUiState
+import com.example.voice.VoiceCommand
 import com.example.voice.VoiceCommandExecutor
 import com.example.voice.VoiceCommandParser
 import com.example.voice.VoiceVerificationResult
-import kotlinx.coroutines.Dispatchers
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+
+private const val TAG = "VoicePilotViewModel"
 
 enum class VoicePilotTab(val routeKey: String) {
     SETUP("setup"),
     HUB("hub"),
     KEYBOARD_READER("keyboard"),
+    MEMORY_VAULT("memory"),
     VOICE_LOCK("owner")
+}
+
+enum class OrbFaceState(val label: String) {
+    IDLE("Ready"),
+    LISTENING("Listening"),
+    THINKING("Thinking"),
+    UNSURE("Needs Confirmation"),
+    DONE("Done"),
+    OFFLINE("Offline Mode"),
+    PAUSED_BANKING("Banking Guard")
 }
 
 data class CommandHistoryEntry(
@@ -43,34 +85,44 @@ data class CommandHistoryEntry(
 data class VoicePilotUiState(
     val activeTab: VoicePilotTab = VoicePilotTab.SETUP,
     val permissions: PermissionSnapshot = PermissionSnapshot(),
+    val orbFace: OrbFaceState = OrbFaceState.IDLE,
     val lastTranscript: String = "",
     val lastOutcome: CommandExecutionOutcome? = null,
+    val lastModelUsed: String = "On-Device Ready",
+    val lastSourceNote: String = "",
+    val lastLatencyMs: Long = 0L,
     val commandHistory: List<CommandHistoryEntry> = emptyList(),
+    val pendingConfirmation: PendingConfirmation? = null,
+    val pendingSecondsLeft: Int = 0,
     val isVerifyingOwner: Boolean = false,
     val ownerVerifyAmplitude: Float = 0f,
     val isEnrollingSample: Boolean = false,
+    val isHumListening: Boolean = false,
     val enrollmentMessage: String? = null,
     val lastVerification: VoiceVerificationResult? = null,
     val dictationDraft: String = "",
     val lastGrammarResult: GrammarFixResult? = null,
-    val bookTitle: String = "The Adventures of Sherlock Holmes — Chapter I",
-    val bookContent: String = DEFAULT_SAMPLE_BOOK,
+    val isPolishingWithAi: Boolean = false,
+    val loadedBook: LoadedAudiobook = AudiobookEngine.defaultBook,
+    val isRecordingScript: Boolean = false,
+    val recordedScriptSteps: List<String> = emptyList(),
+    val decryptedVaultTexts: Map<String, String> = emptyMap(),
+    val savedByokProviders: Set<String> = emptySet(),
+    val byokTestResults: Map<String, ProviderTestResult> = emptyMap(),
+    val testingProviderId: String? = null,
+    val doctorReport: String? = null,
+    val cloudStatusError: String? = null,
     val windowBrightness: Float? = null
-) {
-    companion object {
-        val DEFAULT_SAMPLE_BOOK = """
-            To Sherlock Holmes she is always the woman. I have seldom heard him mention her under any other name. In his eyes she eclipses and predominates the whole of her sex.
-            
-            One night — it was on the twentieth of March, 1888 — I was returning from a journey to a patient, when my way led me through Baker Street. As I passed the well-remembered door, I was seized with a keen desire to see Holmes again, and to know how he was employing his extraordinary powers.
-            
-            His rooms were brilliantly lit, and even as I looked up, I saw his tall, spare figure pass twice in a dark silhouette against the blind. Say "read book" to listen aloud, or "stop reading" at any time.
-        """.trimIndent()
-    }
-}
+)
 
-class VoicePilotViewModel(application: Application) : AndroidViewModel(application) {
+class VoicePilotViewModel(
+    private val appContext: Context,
+    private val cloudRepo: VoicePilotCloudRepository,
+    private val aiBrain: VoicePilotAiBrain,
+    val currentUserId: String
+) : ViewModel() {
 
-    val preferences = VoicePilotPreferences(application.applicationContext)
+    val preferences = VoicePilotPreferences(appContext)
 
     val settings: StateFlow<VoicePilotSettings> = preferences.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -78,28 +130,69 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
         initialValue = VoicePilotSettings()
     )
 
+    // Firestore reactive streams with two-tier CancellationException / FirebaseFirestoreException unwrapping
+    val persona: StateFlow<UserPersonaProfile> = cloudRepo.observePersona(currentUserId)
+        .catch { e ->
+            handleFlowFailure("persona", e)
+            emit(UserPersonaProfile(userId = currentUserId))
+        }
+        .let { flow ->
+            kotlinx.coroutines.flow.flow {
+                flow.collect { emit(it ?: UserPersonaProfile(userId = currentUserId)) }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPersonaProfile(userId = currentUserId))
+
+    val memories: StateFlow<List<VoiceMemoryItem>> = cloudRepo.observeMemories(currentUserId)
+        .catch { e ->
+            handleFlowFailure("memories", e)
+            emit(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val scripts: StateFlow<List<VoiceScript>> = cloudRepo.observeScripts(currentUserId)
+        .catch { e ->
+            handleFlowFailure("scripts", e)
+            emit(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val scheduledMessages: StateFlow<List<ScheduledMessageDoc>> = cloudRepo.observeScheduledMessages(currentUserId)
+        .catch { e ->
+            handleFlowFailure("scheduled messages", e)
+            emit(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val vaultNotes: StateFlow<List<VaultNoteDoc>> = cloudRepo.observeVaultNotes(currentUserId)
+        .catch { e ->
+            handleFlowFailure("vault notes", e)
+            emit(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val isFloatingRunning: StateFlow<Boolean> = FloatingVoiceOverlayService.isRunning
+    val accessibilityConnected: StateFlow<Boolean> = VoicePilotAccessibilityService.isConnected
+    val bankingPaused: StateFlow<Boolean> = VoicePilotAccessibilityService.bankingPaused
+    val overlayGuideMode: StateFlow<OverlayGuideMode> = VoicePilotAccessibilityService.guideMode
+    val visibleScreenButtons: StateFlow<List<ScreenButtonNode>> = VoicePilotAccessibilityService.visibleButtons
 
     private val _uiState = MutableStateFlow(VoicePilotUiState())
     val uiState: StateFlow<VoicePilotUiState> = _uiState.asStateFlow()
 
     private var activeDictationMode = false
+    private var confirmationTickerJob: Job? = null
 
     val executor = VoiceCommandExecutor(
-        context = application.applicationContext,
+        context = appContext,
         preferences = preferences,
-        onBrightnessChange = { level ->
-            _uiState.value = _uiState.value.copy(windowBrightness = level)
-        },
+        onBrightnessChange = { level -> _uiState.value = _uiState.value.copy(windowBrightness = level) },
         onNavigateTab = { tabKey ->
-            val target = VoicePilotTab.entries.firstOrNull { it.routeKey == tabKey }
-            if (target != null) {
-                selectTab(target)
-            }
+            VoicePilotTab.entries.firstOrNull { it.routeKey == tabKey }?.let(::selectTab)
         }
     )
 
-    private val speechController = SpeechRecognitionController(application.applicationContext) { transcript ->
+    private val speechController = SpeechRecognitionController(appContext) { transcript ->
         if (activeDictationMode) {
             activeDictationMode = false
             applyDictationToSandbox(transcript)
@@ -110,17 +203,78 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
 
     val speechState: StateFlow<SpeechUiState> = speechController.state
     val isSpeaking: StateFlow<Boolean> = executor.isSpeaking
+    val spokenWordRange: StateFlow<IntRange?> = executor.spokenWordRange
     val brightnessLevel: StateFlow<Float> = executor.brightnessLevel
     val volumePercent: StateFlow<Int> = executor.volumePercent
     val highlightedTargetId: StateFlow<String?> = InAppScreenRegistry.highlightedTargetId
 
     init {
         refreshPermissions()
-        InAppScreenRegistry.setBookTextProvider { _uiState.value.bookContent }
+        refreshSavedByokState()
+        InAppScreenRegistry.setBookTextProvider { _uiState.value.loadedBook.currentChapter.text }
+
+        // Observe banking pause & speech state to update expressive Orb Face
+        viewModelScope.launch {
+            bankingPaused.collect { paused ->
+                if (paused) _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.PAUSED_BANKING)
+                else if (_uiState.value.orbFace == OrbFaceState.PAUSED_BANKING) {
+                    _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.IDLE)
+                }
+            }
+        }
+        viewModelScope.launch {
+            speechState.collect { st ->
+                if (st.isListening) _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.LISTENING)
+            }
+        }
+
+        // Auto-purge expired Voice Vault notes & check due Scheduled WhatsApp messages
+        viewModelScope.launch {
+            vaultNotes.collect { list ->
+                val now = System.currentTimeMillis()
+                list.filter { it.expiresAtEpochMs in 1..now }.forEach { expired ->
+                    cloudRepo.deleteVaultNote(expired.id)
+                }
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(15_000L)
+                val now = System.currentTimeMillis()
+                val due = scheduledMessages.value.firstOrNull {
+                    it.status == "scheduled" && it.scheduledForEpochMs in 1..now
+                }
+                if (due != null && _uiState.value.pendingConfirmation == null) {
+                    val prompt = "Scheduled WhatsApp for ${due.recipientName} is ready: \"${due.messageText}\". Say Yes to open and send, or stay silent to cancel."
+                    val pending = PendingConfirmation(
+                        id = "sched_${due.id}",
+                        title = "Scheduled WhatsApp Due",
+                        readBackPrompt = prompt,
+                        onConfirm = {
+                            cloudRepo.markScheduledMessageStatus(due.id, "sent")
+                            executor.launchWhatsAppConfirmed(due.recipientName, due.recipientPhone.ifBlank { null }, due.messageText)
+                        }
+                    )
+                    setPendingConfirmation(pending)
+                    if (settings.value.speakFeedbackEnabled) executor.speakAloud(prompt)
+                }
+            }
+        }
+    }
+
+    private fun handleFlowFailure(label: String, e: Throwable) {
+        val firestoreEx = generateSequence(e) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreEx == null && e is CancellationException) throw e
+        Log.e(TAG, "Error observing $label", firestoreEx ?: e)
+        _uiState.value = _uiState.value.copy(
+            cloudStatusError = "Cloud sync paused for $label. On-device controls still work."
+        )
     }
 
     fun refreshPermissions() {
-        val snapshot = PermissionChecker.inspect(getApplication())
+        val snapshot = PermissionChecker.inspect(appContext)
         executor.refreshVolume()
         _uiState.value = _uiState.value.copy(permissions = snapshot)
     }
@@ -133,10 +287,10 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
         if (speechController.state.value.isListening) {
             speechController.stopListening()
             activeDictationMode = false
+            _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.IDLE)
             return
         }
         if (_uiState.value.isVerifyingOwner || _uiState.value.isEnrollingSample) return
-
         activeDictationMode = forDictationSandbox
 
         viewModelScope.launch {
@@ -144,31 +298,17 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
             if (!forDictationSandbox && currentSettings.ownerLockEnabled && currentSettings.isOwnerEnrolled) {
                 _uiState.value = _uiState.value.copy(
                     isVerifyingOwner = true,
-                    ownerVerifyAmplitude = 0f
+                    ownerVerifyAmplitude = 0f,
+                    orbFace = OrbFaceState.LISTENING
                 )
-                val capture = OwnerVoiceProfileEngine.captureVoiceprint(
-                    context = getApplication(),
-                    durationMs = 1600L,
-                    onAmplitude = { amp ->
-                        _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
-                    }
-                )
-                _uiState.value = _uiState.value.copy(
-                    isVerifyingOwner = false,
-                    ownerVerifyAmplitude = 0f
-                )
-
+                val capture = OwnerVoiceProfileEngine.captureVoiceprint(appContext, durationMs = 1500L) { amp ->
+                    _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
+                }
+                _uiState.value = _uiState.value.copy(isVerifyingOwner = false, ownerVerifyAmplitude = 0f)
                 if (!capture.success) {
-                    _uiState.value = _uiState.value.copy(
-                        lastOutcome = CommandExecutionOutcome(
-                            success = false,
-                            title = "Owner Voice Check",
-                            detail = capture.errorMessage ?: "Could not hear speech to verify owner voice."
-                        )
-                    )
+                    recordOutcome("", CommandExecutionOutcome(false, "Owner Voice Check", capture.errorMessage ?: "Could not hear voice."))
                     return@launch
                 }
-
                 val verification = OwnerVoiceProfileEngine.verifyVoiceprint(
                     ownerVector = currentSettings.ownerVoiceVector,
                     candidateVector = capture.featureVector,
@@ -176,20 +316,13 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
                     threshold = currentSettings.ownerThreshold
                 )
                 _uiState.value = _uiState.value.copy(lastVerification = verification)
-
                 if (!verification.isOwner) {
-                    _uiState.value = _uiState.value.copy(
-                        lastOutcome = CommandExecutionOutcome(
-                            success = false,
-                            title = "Ignored — Not Owner",
-                            detail = verification.message
-                        )
-                    )
+                    recordOutcome("", CommandExecutionOutcome(false, "Ignored — Not Owner", verification.message))
                     return@launch
                 }
             }
-
-            speechController.startListening()
+            val langTag = if (forDictationSandbox) "en-US" else currentSettings.speechLanguageTag
+            speechController.startListening(langTag)
         }
     }
 
@@ -199,25 +332,171 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun processSpokenCommand(transcript: String) {
         viewModelScope.launch {
-            val currentSettings = preferences.getSnapshot()
+            val startMs = System.currentTimeMillis()
             val cleaned = transcript.trim()
+            if (cleaned.isEmpty()) return@launch
 
-            // Optional passphrase check if owner enabled lock + set passphrase and invoked via text/command
-            val command = VoiceCommandParser.parse(cleaned)
-            val outcome = executor.execute(command)
+            val parsed = VoiceCommandParser.parse(cleaned)
 
-            val entry = CommandHistoryEntry(
-                id = System.currentTimeMillis(),
-                transcript = cleaned,
-                outcome = outcome
-            )
+            // 1. Handle active 60-second Silence-Means-No confirmation first
+            val activePending = _uiState.value.pendingConfirmation
+            if (activePending != null && !activePending.isExpired() && parsed is VoiceCommand.ConfirmAnswer) {
+                if (parsed.confirmed) confirmPendingAction() else cancelPendingAction()
+                return@launch
+            }
+
+            // 2. If Do-It-Once script recording is active, capture step
+            if (_uiState.value.isRecordingScript && parsed !is VoiceCommand.RunScript) {
+                _uiState.value = _uiState.value.copy(
+                    recordedScriptSteps = (_uiState.value.recordedScriptSteps + cleaned).take(25)
+                )
+            }
+
+            val safetyLevel = runCatching { SafetyLevel.valueOf(persona.value.safetyLevel) }
+                .getOrDefault(SafetyLevel.MEDIUM)
+
+            // 3. Handle ViewModel-level stateful commands (Memory, Scripts, Audiobook, Tone, Doctor, Scheduled WA)
+            val handledOutcome: CommandExecutionOutcome? = when (parsed) {
+                is VoiceCommand.GoToChapter -> {
+                    selectChapter(parsed.chapterNumber)
+                    CommandExecutionOutcome(true, "Chapter ${parsed.chapterNumber}", "Switched to Chapter ${parsed.chapterNumber}.")
+                }
+                is VoiceCommand.ShiftTone -> {
+                    shiftDraftTone(parsed.tone)
+                    CommandExecutionOutcome(true, "${parsed.tone.label} Tone", "Shifted draft to ${parsed.tone.label} tone offline.")
+                }
+                is VoiceCommand.RememberFact -> {
+                    val res = cloudRepo.addMemory(parsed.fact, category = "personal", status = "active")
+                    if (res.isSuccess) CommandExecutionOutcome(true, "Remembered", "Saved: \"${parsed.fact}\".")
+                    else CommandExecutionOutcome(false, "Memory Error", "Could not save right now.")
+                }
+                is VoiceCommand.RecallMemory -> {
+                    val active = memories.value.filter { it.status == "active" }
+                    val summary = if (active.isEmpty()) "I don't have any saved memories yet."
+                    else "I remember: " + active.take(4).joinToString("; ") { it.fact }
+                    CommandExecutionOutcome(true, "Your Memory", summary)
+                }
+                is VoiceCommand.ForgetFact -> {
+                    val match = memories.value.firstOrNull { it.fact.contains(parsed.query, ignoreCase = true) }
+                    if (match != null) {
+                        cloudRepo.deleteMemory(match.id)
+                        CommandExecutionOutcome(true, "Forgotten", "Removed \"${match.fact}\".")
+                    } else {
+                        CommandExecutionOutcome(false, "Not Found", "I couldn't find that memory.")
+                    }
+                }
+                is VoiceCommand.RunScript -> {
+                    val match = scripts.value.firstOrNull {
+                        it.name.equals(parsed.scriptName, ignoreCase = true) ||
+                            it.triggerPhrase.contains(parsed.scriptName.lowercase())
+                    }
+                    if (match != null) {
+                        replayScriptOffline(match)
+                        CommandExecutionOutcome(true, "Replaying ${match.name}", "Running ${match.steps.size} saved steps offline.")
+                    } else {
+                        CommandExecutionOutcome(false, "Script Not Found", "No script named \"${parsed.scriptName}\".")
+                    }
+                }
+                is VoiceCommand.ScheduleWhatsApp -> {
+                    val contact = settings.value.quickContacts.firstOrNull {
+                        it.name.equals(parsed.recipient, ignoreCase = true)
+                    }
+                    val dueEpoch = System.currentTimeMillis() + parsed.delayMinutes * 60_000L
+                    cloudRepo.addScheduledMessage(
+                        recipientName = contact?.name ?: parsed.recipient,
+                        recipientPhone = contact?.phoneNumber,
+                        messageText = parsed.message,
+                        scheduledForEpochMs = dueEpoch
+                    )
+                    CommandExecutionOutcome(
+                        true,
+                        "WhatsApp Scheduled",
+                        "Scheduled for ${contact?.name ?: parsed.recipient} in ${parsed.delayMinutes} min (phone must be unlocked)."
+                    )
+                }
+                is VoiceCommand.RunDoctor -> {
+                    val report = runDoctorAudit()
+                    CommandExecutionOutcome(true, "Doctor Check", report)
+                }
+                is VoiceCommand.WhySlowDiagnostics -> {
+                    val warm = aiBrain.isPhoneWarm()
+                    val online = aiBrain.isOnline()
+                    val msg = "Last step took ${_uiState.value.lastLatencyMs} ms using ${_uiState.value.lastModelUsed}. " +
+                        "Network is ${if (online) "online" else "offline"}; thermal status is ${if (warm) "warm (lite model)" else "cool"}."
+                    CommandExecutionOutcome(true, "Diagnostics", msg)
+                }
+                is VoiceCommand.AskSource -> {
+                    val src = _uiState.value.lastSourceNote.ifBlank { "That answer came from ${_uiState.value.lastModelUsed}." }
+                    CommandExecutionOutcome(true, "Source", src)
+                }
+                is VoiceCommand.FamilyCheckIn -> {
+                    cloudRepo.addMemory("Family check-in: I am okay.", category = "family_board", status = "active")
+                    CommandExecutionOutcome(true, "Family Check-In", "Posted check-in to your Family Board.")
+                }
+                is VoiceCommand.ConfirmAnswer -> CommandExecutionOutcome(true, "No Pending Prompt", "Nothing waiting for confirmation.")
+                else -> null
+            }
+
+            if (handledOutcome != null) {
+                val ms = System.currentTimeMillis() - startMs
+                _uiState.value = _uiState.value.copy(lastLatencyMs = ms, orbFace = if (handledOutcome.success) OrbFaceState.DONE else OrbFaceState.UNSURE)
+                recordOutcome(cleaned, handledOutcome)
+                if (settings.value.speakFeedbackEnabled && handledOutcome.spokenFeedback.isNotBlank()) {
+                    executor.speakAloud(handledOutcome.spokenFeedback)
+                }
+                return@launch
+            }
+
+            // 4. Execute via VoiceCommandExecutor (Accessibility / System / WhatsApp confirmation / Intents)
+            val execOutcome = executor.execute(parsed, rawTranscript = cleaned, safetyLevel = safetyLevel)
+            if (execOutcome.pendingConfirmation != null) {
+                setPendingConfirmation(execOutcome.pendingConfirmation)
+                recordOutcome(cleaned, execOutcome)
+                return@launch
+            }
+
+            // 5. If open-ended speech, route through Firebase AI Logic (Gemini 3.5 / 3.8) + BYOK + Offline fallback
+            if (execOutcome.needsAiFallback) {
+                _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.THINKING)
+                val decision = aiBrain.askAssistant(
+                    userSpeech = cleaned,
+                    persona = persona.value,
+                    memories = memories.value,
+                    screenButtons = visibleScreenButtons.value.map { it.label },
+                    offlineOnly = settings.value.offlineOnlyMode
+                )
+                val ms = System.currentTimeMillis() - startMs
+                _uiState.value = _uiState.value.copy(
+                    lastModelUsed = decision.modelUsed,
+                    lastSourceNote = decision.sourceNote,
+                    lastLatencyMs = ms,
+                    orbFace = when {
+                        decision.offlineFallback -> OrbFaceState.OFFLINE
+                        decision.confidence < 0.75 -> OrbFaceState.UNSURE
+                        else -> OrbFaceState.DONE
+                    }
+                )
+                val aiOutcome = CommandExecutionOutcome(
+                    success = !decision.offlineFallback,
+                    title = decision.modelUsed,
+                    detail = decision.reply,
+                    spokenFeedback = decision.reply
+                )
+                recordOutcome(cleaned, aiOutcome)
+                if (settings.value.speakFeedbackEnabled && decision.reply.isNotBlank()) {
+                    executor.speakAloud(decision.reply)
+                }
+                return@launch
+            }
+
+            val ms = System.currentTimeMillis() - startMs
             _uiState.value = _uiState.value.copy(
-                lastTranscript = cleaned,
-                lastOutcome = outcome,
-                commandHistory = (listOf(entry) + _uiState.value.commandHistory).take(12)
+                lastModelUsed = "On-Device Engine",
+                lastLatencyMs = ms,
+                orbFace = if (execOutcome.success) OrbFaceState.DONE else OrbFaceState.UNSURE
             )
+            recordOutcome(cleaned, execOutcome)
 
-            // Clear visual tap highlight after brief pulse
             if (InAppScreenRegistry.highlightedTargetId.value != null) {
                 delay(900L)
                 InAppScreenRegistry.clearHighlight()
@@ -225,20 +504,107 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    private fun recordOutcome(transcript: String, outcome: CommandExecutionOutcome) {
+        val entry = CommandHistoryEntry(System.currentTimeMillis(), transcript, outcome)
+        _uiState.value = _uiState.value.copy(
+            lastTranscript = transcript,
+            lastOutcome = outcome,
+            commandHistory = (listOf(entry) + _uiState.value.commandHistory).take(15)
+        )
+    }
+
+    // --- 60-Second Silence-Means-No Confirmation ---
+
+    private fun setPendingConfirmation(pending: PendingConfirmation) {
+        confirmationTickerJob?.cancel()
+        _uiState.value = _uiState.value.copy(
+            pendingConfirmation = pending,
+            pendingSecondsLeft = pending.remainingSeconds(),
+            orbFace = OrbFaceState.UNSURE
+        )
+        confirmationTickerJob = viewModelScope.launch {
+            while (isActive) {
+                val left = pending.remainingSeconds()
+                _uiState.value = _uiState.value.copy(pendingSecondsLeft = left)
+                if (left <= 0) {
+                    SafetyRunner.disarmMoneyGate()
+                    _uiState.value = _uiState.value.copy(
+                        pendingConfirmation = null,
+                        pendingSecondsLeft = 0,
+                        orbFace = OrbFaceState.IDLE
+                    )
+                    recordOutcome("timeout", CommandExecutionOutcome(false, "Cancelled (Silence)", "60 seconds passed. Action cancelled."))
+                    break
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    fun confirmPendingAction() {
+        val pending = _uiState.value.pendingConfirmation ?: return
+        confirmationTickerJob?.cancel()
+        _uiState.value = _uiState.value.copy(pendingConfirmation = null, pendingSecondsLeft = 0)
+        viewModelScope.launch {
+            if (pending.requiresMoneyGate) SafetyRunner.armMoneyGateFromYes()
+            val msg = pending.onConfirm()
+            _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.DONE)
+            recordOutcome("Yes", CommandExecutionOutcome(true, "Confirmed", msg))
+            if (settings.value.speakFeedbackEnabled) executor.speakAloud(msg)
+        }
+    }
+
+    fun cancelPendingAction() {
+        confirmationTickerJob?.cancel()
+        SafetyRunner.disarmMoneyGate()
+        _uiState.value = _uiState.value.copy(
+            pendingConfirmation = null,
+            pendingSecondsLeft = 0,
+            orbFace = OrbFaceState.IDLE
+        )
+        recordOutcome("No", CommandExecutionOutcome(false, "Cancelled", "Action cancelled."))
+    }
+
+    // --- Hum-to-Scroll ---
+
+    fun startHumToScroll() {
+        if (_uiState.value.isHumListening) return
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(isHumListening = true, orbFace = OrbFaceState.LISTENING)
+            val (gesture, pitch) = HumDetectorEngine.detectHum(appContext, durationMs = 1600L) { amp ->
+                _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
+            }
+            _uiState.value = _uiState.value.copy(isHumListening = false, ownerVerifyAmplitude = 0f)
+            when (gesture) {
+                HumGesture.LOW_HUM_SCROLL_DOWN -> {
+                    val out = executor.execute(VoiceCommand.Scroll(ScrollDirection.DOWN), "go down")
+                    recordOutcome("Low Hum (${pitch.toInt()} Hz)", out)
+                }
+                HumGesture.HIGH_HUM_SCROLL_UP -> {
+                    val out = executor.execute(VoiceCommand.Scroll(ScrollDirection.UP), "go up")
+                    recordOutcome("High Hum (${pitch.toInt()} Hz)", out)
+                }
+                HumGesture.NONE -> {
+                    recordOutcome("Hum", CommandExecutionOutcome(false, "No Hum Heard", "Hold a steady hum to scroll."))
+                }
+            }
+        }
+    }
+
+    // --- Keyboard Sandbox, Offline Tone Shifter & Gemini Polish ---
+
     private fun applyDictationToSandbox(rawTranscript: String) {
         viewModelScope.launch {
-            val fixEnabled = preferences.getSnapshot().grammarFixEnabled
-            val result = if (fixEnabled) {
-                EnglishGrammarFixer.fix(rawTranscript, addEndingPunctuation = true)
+            val snap = preferences.getSnapshot()
+            val mode = SentenceMode.fromId(snap.keyboardSentenceMode)
+            val result = if (snap.grammarFixEnabled) {
+                EnglishGrammarFixer.fix(rawTranscript, addEndingPunctuation = true, sentenceMode = mode)
             } else {
                 GrammarFixResult(rawTranscript, rawTranscript, emptyList())
             }
             val current = _uiState.value.dictationDraft
             val nextDraft = if (current.isBlank()) result.fixed else "$current ${result.fixed}"
-            _uiState.value = _uiState.value.copy(
-                dictationDraft = nextDraft,
-                lastGrammarResult = result
-            )
+            _uiState.value = _uiState.value.copy(dictationDraft = nextDraft, lastGrammarResult = result)
         }
     }
 
@@ -249,21 +615,38 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
     fun runGrammarFixOnDraft() {
         val raw = _uiState.value.dictationDraft
         if (raw.isBlank()) return
-        val result = EnglishGrammarFixer.fix(raw, addEndingPunctuation = true)
+        val mode = SentenceMode.fromId(settings.value.keyboardSentenceMode)
+        val result = EnglishGrammarFixer.fix(raw, addEndingPunctuation = true, sentenceMode = mode)
+        _uiState.value = _uiState.value.copy(dictationDraft = result.fixed, lastGrammarResult = result)
+    }
+
+    fun shiftDraftTone(tone: OfflineTone) {
+        val raw = _uiState.value.dictationDraft.ifBlank { return }
+        val shifted = OfflineToneShifter.shift(raw, tone)
         _uiState.value = _uiState.value.copy(
-            dictationDraft = result.fixed,
-            lastGrammarResult = result
+            dictationDraft = shifted,
+            lastGrammarResult = GrammarFixResult(raw, shifted, listOf("Shifted offline to ${tone.label} tone"))
         )
+    }
+
+    fun polishDraftWithGemini() {
+        val raw = _uiState.value.dictationDraft.ifBlank { return }
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(isPolishingWithAi = true)
+            val (polished, engine) = aiBrain.polishDictation(raw, tone = "clear and natural")
+            _uiState.value = _uiState.value.copy(
+                isPolishingWithAi = false,
+                dictationDraft = polished,
+                lastModelUsed = engine,
+                lastGrammarResult = GrammarFixResult(raw, polished, listOf("Polished by $engine"))
+            )
+        }
     }
 
     fun undoLastGrammarFixInSandbox() {
         val last = _uiState.value.lastGrammarResult ?: return
         val draft = _uiState.value.dictationDraft
-        val updated = if (draft.endsWith(last.fixed)) {
-            draft.removeSuffix(last.fixed) + last.original
-        } else {
-            last.original
-        }
+        val updated = if (draft.endsWith(last.fixed)) draft.removeSuffix(last.fixed) + last.original else last.original
         _uiState.value = _uiState.value.copy(dictationDraft = updated, lastGrammarResult = null)
     }
 
@@ -271,81 +654,218 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.value = _uiState.value.copy(dictationDraft = "", lastGrammarResult = null)
     }
 
+    // --- Audiobook Engine (TXT + PDF + Chapters + Live Word Highlight) ---
+
     fun loadBookFromUri(uri: Uri) {
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                try {
-                    val resolver = getApplication<Application>().contentResolver
-                    resolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-                        reader.readText().take(18000)
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            if (!loaded.isNullOrBlank()) {
-                val title = uri.lastPathSegment?.substringAfterLast('/') ?: "Loaded Book"
-                _uiState.value = _uiState.value.copy(
-                    bookTitle = title,
-                    bookContent = loaded
-                )
+            val loaded = AudiobookEngine.loadFromUri(appContext, uri)
+            if (loaded != null) {
+                _uiState.value = _uiState.value.copy(loadedBook = loaded)
+                InAppScreenRegistry.setBookTextProvider { _uiState.value.loadedBook.currentChapter.text }
             }
         }
     }
 
-    fun startBookReading() {
-        executor.speakAloud(_uiState.value.bookContent)
+    fun selectChapter(chapterNumber: Int) {
+        val book = _uiState.value.loadedBook
+        val idx = (chapterNumber - 1).coerceIn(0, (book.chapters.size - 1).coerceAtLeast(0))
+        _uiState.value = _uiState.value.copy(loadedBook = book.copy(activeChapterIndex = idx))
+        InAppScreenRegistry.setBookTextProvider { _uiState.value.loadedBook.currentChapter.text }
     }
 
-    fun stopReadingAloud() {
-        executor.stopSpeaking()
+    fun startBookReading() {
+        val chapterText = _uiState.value.loadedBook.currentChapter.text
+        executor.speakAloud(chapterText, trackBookRange = true)
     }
+
+    fun stopReadingAloud() = executor.stopSpeaking()
+
+    // --- Do-It-Once Scripts (Record & Zero-AI Offline Replay) ---
+
+    fun startScriptRecording() {
+        _uiState.value = _uiState.value.copy(isRecordingScript = true, recordedScriptSteps = emptyList())
+    }
+
+    fun stopAndSaveScript(name: String) {
+        val steps = _uiState.value.recordedScriptSteps
+        _uiState.value = _uiState.value.copy(isRecordingScript = false, recordedScriptSteps = emptyList())
+        if (steps.isEmpty()) return
+        viewModelScope.launch {
+            cloudRepo.saveScript(name = name, triggerPhrase = name.lowercase(), steps = steps)
+        }
+    }
+
+    fun cancelScriptRecording() {
+        _uiState.value = _uiState.value.copy(isRecordingScript = false, recordedScriptSteps = emptyList())
+    }
+
+    fun replayScriptOffline(script: VoiceScript) {
+        viewModelScope.launch {
+            cloudRepo.incrementScriptRunCount(script.id)
+            for (step in script.steps) {
+                val cmd = VoiceCommandParser.parse(step)
+                val out = executor.execute(cmd, rawTranscript = step)
+                recordOutcome("Script: $step", out)
+                delay(650L)
+            }
+        }
+    }
+
+    fun deleteScript(scriptId: String) {
+        viewModelScope.launch { cloudRepo.deleteScript(scriptId) }
+    }
+
+    // --- Persona, Memory, Family Board & Encrypted Voice Vault ---
+
+    fun savePersonaProfile(
+        soulText: String,
+        userBioText: String,
+        voiceCharacter: String,
+        safetyLevel: String,
+        trustedContactName: String,
+        trustedContactPhone: String
+    ) {
+        viewModelScope.launch {
+            val current = persona.value
+            cloudRepo.savePersona(
+                current.copy(
+                    soulText = soulText,
+                    userBioText = userBioText,
+                    voiceCharacter = voiceCharacter,
+                    safetyLevel = safetyLevel,
+                    trustedContactName = trustedContactName,
+                    trustedContactPhone = trustedContactPhone
+                )
+            )
+        }
+    }
+
+    fun setSafetyLevel(level: SafetyLevel) {
+        viewModelScope.launch {
+            cloudRepo.savePersona(persona.value.copy(safetyLevel = level.name))
+        }
+    }
+
+    fun addMemoryItem(fact: String, category: String = "personal", status: String = "active") {
+        if (fact.isBlank()) return
+        viewModelScope.launch { cloudRepo.addMemory(fact, category, status) }
+    }
+
+    fun approveMemory(id: String) {
+        viewModelScope.launch { cloudRepo.approveMemory(id) }
+    }
+
+    fun deleteMemory(id: String) {
+        viewModelScope.launch { cloudRepo.deleteMemory(id) }
+    }
+
+    fun cancelScheduledMessage(id: String) {
+        viewModelScope.launch { cloudRepo.markScheduledMessageStatus(id, "cancelled") }
+    }
+
+    fun saveEncryptedVaultNote(title: String, secretPlaintext: String, ttlHours: Int) {
+        if (secretPlaintext.isBlank()) return
+        viewModelScope.launch {
+            val enc = KeystoreCryptoManager.encrypt(secretPlaintext.trim())
+            val expiresAt = if (ttlHours > 0) System.currentTimeMillis() + ttlHours * 3_600_000L else 0L
+            cloudRepo.addVaultNote(title, enc.ciphertextB64, enc.ivB64, expiresAt)
+        }
+    }
+
+    fun toggleDecryptVaultNote(note: VaultNoteDoc) {
+        val currentMap = _uiState.value.decryptedVaultTexts.toMutableMap()
+        if (currentMap.containsKey(note.id)) {
+            currentMap.remove(note.id)
+        } else {
+            val plain = KeystoreCryptoManager.decrypt(note.ciphertextB64, note.ivB64)
+                ?: "Encrypted on another device key."
+            currentMap[note.id] = plain
+        }
+        _uiState.value = _uiState.value.copy(decryptedVaultTexts = currentMap)
+    }
+
+    fun deleteVaultNote(id: String) {
+        viewModelScope.launch { cloudRepo.deleteVaultNote(id) }
+    }
+
+    // --- BYOK Encrypted Keys & Test Connection ---
+
+    private fun refreshSavedByokState() {
+        val saved = ByokProvider.entries
+            .filter { it != ByokProvider.GEMINI_AI_LOGIC && KeystoreCryptoManager.hasProviderKey(appContext, it.id) }
+            .map { it.id }
+            .toSet()
+        _uiState.value = _uiState.value.copy(savedByokProviders = saved)
+    }
+
+    fun saveByokKey(provider: ByokProvider, rawKey: String) {
+        KeystoreCryptoManager.saveProviderKey(appContext, provider.id, rawKey)
+        refreshSavedByokState()
+    }
+
+    fun testProviderConnection(provider: ByokProvider) {
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(testingProviderId = provider.id)
+            val result = aiBrain.testProviderConnection(provider)
+            val updated = _uiState.value.byokTestResults.toMutableMap()
+            updated[provider.id] = result
+            _uiState.value = _uiState.value.copy(
+                testingProviderId = null,
+                byokTestResults = updated
+            )
+        }
+    }
+
+    // --- Doctor Audit ---
+
+    fun runDoctorAudit(): String {
+        val p = PermissionChecker.inspect(appContext)
+        val online = aiBrain.isOnline()
+        val warm = aiBrain.isPhoneWarm()
+        val report = buildString {
+            append("Permissions: ${p.completedCount}/${p.totalCount}. ")
+            append("Accessibility: ${if (p.accessibilityEnabled) "ON" else "OFF"}. ")
+            append("Owner Lock: ${if (settings.value.ownerLockEnabled && settings.value.isOwnerEnrolled) "ON" else "OFF"}. ")
+            append("Banking Guard: HARDLINE ON. ")
+            append("Network: ${if (online) "Online (Gemini AI Logic ready)" else "Offline (On-device mode ready)"}. ")
+            append("Thermal: ${if (warm) "Warm (Lite model)" else "Normal"}.")
+        }
+        _uiState.value = _uiState.value.copy(doctorReport = report)
+        return report
+    }
+
+    // --- Owner Voice Enrollment & Verification ---
 
     fun recordOwnerEnrollmentSample() {
         if (_uiState.value.isEnrollingSample) return
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
                 isEnrollingSample = true,
-                enrollmentMessage = "Recording your voice… speak the English phrase clearly.",
+                enrollmentMessage = "Recording your voice… speak clearly.",
                 ownerVerifyAmplitude = 0f
             )
-            val capture = OwnerVoiceProfileEngine.captureVoiceprint(
-                context = getApplication(),
-                durationMs = 2700L,
-                onAmplitude = { amp ->
-                    _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
-                }
-            )
+            val capture = OwnerVoiceProfileEngine.captureVoiceprint(appContext, durationMs = 2600L) { amp ->
+                _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
+            }
             if (!capture.success) {
                 _uiState.value = _uiState.value.copy(
                     isEnrollingSample = false,
                     ownerVerifyAmplitude = 0f,
-                    enrollmentMessage = capture.errorMessage ?: "Enrollment sample failed."
+                    enrollmentMessage = capture.errorMessage ?: "Enrollment failed."
                 )
                 return@launch
             }
-
             val current = preferences.getSnapshot()
             val newCount = (current.ownerSampleCount + 1).coerceAtMost(3)
             val merged = OwnerVoiceProfileEngine.mergeEnrollmentVectors(
-                existingVector = current.ownerVoiceVector,
-                existingCount = current.ownerSampleCount,
-                newVector = capture.featureVector
+                current.ownerVoiceVector, current.ownerSampleCount, capture.featureVector
             )
             preferences.saveOwnerVoiceSample(merged, newCount)
-
-            val pitchNote = if (capture.estimatedPitchHz > 0f) {
-                " (${capture.estimatedPitchHz.toInt()} Hz pitch captured)"
-            } else ""
-
             _uiState.value = _uiState.value.copy(
                 isEnrollingSample = false,
                 ownerVerifyAmplitude = 0f,
-                enrollmentMessage = if (newCount >= 3) {
-                    "Owner voice profile complete! Voice Lock is now active$pitchNote."
-                } else {
-                    "Sample $newCount of 3 saved$pitchNote. Record the next phrase."
-                }
+                enrollmentMessage = if (newCount >= 3) "Voice Lock active! Only your voice triggers VoicePilot."
+                else "Sample $newCount of 3 saved. Record the next phrase."
             )
         }
     }
@@ -355,38 +875,23 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val current = preferences.getSnapshot()
             if (!current.isOwnerEnrolled) {
-                _uiState.value = _uiState.value.copy(
-                    enrollmentMessage = "Record all 3 enrollment phrases first to test voice verification."
-                )
+                _uiState.value = _uiState.value.copy(enrollmentMessage = "Record all 3 samples first.")
                 return@launch
             }
-
             _uiState.value = _uiState.value.copy(
                 isVerifyingOwner = true,
-                enrollmentMessage = "Listening for 2.2 seconds to verify speaker…",
+                enrollmentMessage = "Listening for 2 seconds to verify…",
                 ownerVerifyAmplitude = 0f
             )
-            val capture = OwnerVoiceProfileEngine.captureVoiceprint(
-                context = getApplication(),
-                durationMs = 2200L,
-                onAmplitude = { amp ->
-                    _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
-                }
-            )
+            val capture = OwnerVoiceProfileEngine.captureVoiceprint(appContext, durationMs = 2000L) { amp ->
+                _uiState.value = _uiState.value.copy(ownerVerifyAmplitude = amp)
+            }
             if (!capture.success) {
-                _uiState.value = _uiState.value.copy(
-                    isVerifyingOwner = false,
-                    ownerVerifyAmplitude = 0f,
-                    enrollmentMessage = capture.errorMessage
-                )
+                _uiState.value = _uiState.value.copy(isVerifyingOwner = false, enrollmentMessage = capture.errorMessage)
                 return@launch
             }
-
             val result = OwnerVoiceProfileEngine.verifyVoiceprint(
-                ownerVector = current.ownerVoiceVector,
-                candidateVector = capture.featureVector,
-                estimatedPitchHz = capture.estimatedPitchHz,
-                threshold = current.ownerThreshold
+                current.ownerVoiceVector, capture.featureVector, capture.estimatedPitchHz, current.ownerThreshold
             )
             _uiState.value = _uiState.value.copy(
                 isVerifyingOwner = false,
@@ -402,53 +907,33 @@ class VoicePilotViewModel(application: Application) : AndroidViewModel(applicati
             preferences.clearOwnerVoiceProfile()
             _uiState.value = _uiState.value.copy(
                 lastVerification = null,
-                enrollmentMessage = "Owner voiceprint cleared. Record 3 phrases to enroll again."
+                enrollmentMessage = "Owner voiceprint cleared."
             )
         }
     }
 
-    fun setOwnerLockEnabled(enabled: Boolean) {
-        viewModelScope.launch { preferences.setOwnerLockEnabled(enabled) }
-    }
-
-    fun setOwnerThreshold(threshold: Float) {
-        viewModelScope.launch { preferences.setOwnerThreshold(threshold) }
-    }
-
-    fun setGrammarFixEnabled(enabled: Boolean) {
-        viewModelScope.launch { preferences.setGrammarFixEnabled(enabled) }
-    }
-
-    fun setSpeakFeedbackEnabled(enabled: Boolean) {
-        viewModelScope.launch { preferences.setSpeakFeedbackEnabled(enabled) }
-    }
-
-    fun setSpeechRate(rate: Float) {
-        viewModelScope.launch { preferences.setSpeechRate(rate) }
-    }
-
-    fun addReminder(title: String, timeLabel: String) {
-        viewModelScope.launch { preferences.addReminder(title, timeLabel) }
-    }
-
-    fun toggleReminder(id: String) {
-        viewModelScope.launch { preferences.toggleReminder(id) }
-    }
-
-    fun deleteReminder(id: String) {
-        viewModelScope.launch { preferences.deleteReminder(id) }
-    }
-
-    fun addQuickContact(name: String, phone: String) {
-        viewModelScope.launch { preferences.addQuickContact(name, phone) }
-    }
-
-    fun deleteQuickContact(id: String) {
-        viewModelScope.launch { preferences.deleteQuickContact(id) }
-    }
+    // --- Preference Toggles ---
+    fun setOwnerLockEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setOwnerLockEnabled(enabled) } }
+    fun setOwnerThreshold(threshold: Float) { viewModelScope.launch { preferences.setOwnerThreshold(threshold) } }
+    fun setGrammarFixEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setGrammarFixEnabled(enabled) } }
+    fun setSpeakFeedbackEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setSpeakFeedbackEnabled(enabled) } }
+    fun setAlwaysListeningEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setAlwaysListeningEnabled(enabled) } }
+    fun setDrivingModeEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setDrivingModeEnabled(enabled) } }
+    fun setOfflineOnlyMode(enabled: Boolean) { viewModelScope.launch { preferences.setOfflineOnlyMode(enabled) } }
+    fun setSpeechRate(rate: Float) { viewModelScope.launch { preferences.setSpeechRate(rate) } }
+    fun setSpeechLanguageTag(tag: String) { viewModelScope.launch { preferences.setSpeechLanguageTag(tag) } }
+    fun setKeyboardTheme(themeId: String) { viewModelScope.launch { preferences.setKeyboardTheme(themeId) } }
+    fun setKeyboardSentenceMode(modeId: String) { viewModelScope.launch { preferences.setKeyboardSentenceMode(modeId) } }
+    fun setKeyboardHapticsEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setKeyboardHapticsEnabled(enabled) } }
+    fun addReminder(title: String, timeLabel: String) { viewModelScope.launch { preferences.addReminder(title, timeLabel) } }
+    fun toggleReminder(id: String) { viewModelScope.launch { preferences.toggleReminder(id) } }
+    fun deleteReminder(id: String) { viewModelScope.launch { preferences.deleteReminder(id) } }
+    fun addQuickContact(name: String, phone: String) { viewModelScope.launch { preferences.addQuickContact(name, phone) } }
+    fun deleteQuickContact(id: String) { viewModelScope.launch { preferences.deleteQuickContact(id) } }
 
     override fun onCleared() {
         super.onCleared()
+        confirmationTickerJob?.cancel()
         speechController.destroy()
         executor.shutdown()
     }

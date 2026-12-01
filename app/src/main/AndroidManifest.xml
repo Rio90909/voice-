@@ -2,10 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Standard & requested permissions (Play Creator Program compliant: no BIND_ACCESSIBILITY_SERVICE, no QUERY_ALL_PACKAGES) -->
+    <!-- Permissions (AccessibilityService added per explicit user confirmation; no QUERY_ALL_PACKAGES, no storage permissions) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -64,6 +68,20 @@
             </intent-filter>
         </activity>
 
+        <!-- Full-phone Voice Control Accessibility Service (Show Numbers, Show Grid, Tap-by-Words, Banking Guard) -->
+        <service
+            android:name=".accessibility.VoicePilotAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <!-- Custom English Voice Keyboard (InputMethodService) -->
         <service
             android:name=".ime.VoiceInputMethodService"
@@ -85,7 +103,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Floating voice command trigger button for hands-free English accessibility control" />
+                android:value="Floating voice command trigger button for hands-free English and Urdu accessibility control" />
         </service>
 
     </application>

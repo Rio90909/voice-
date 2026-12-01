@@ -2,6 +2,7 @@ package com.example.voice
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -9,16 +10,34 @@ import android.speech.SpeechRecognizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
+
+data class SpeechLanguageOption(
+    val tag: String,
+    val label: String
+)
+
+val SUPPORTED_SPEECH_LANGUAGES = listOf(
+    SpeechLanguageOption("auto", "Any (Auto)"),
+    SpeechLanguageOption("en-US", "English"),
+    SpeechLanguageOption("ur-PK", "اردو Urdu"),
+    SpeechLanguageOption("hi-IN", "हिन्दी Hindi"),
+    SpeechLanguageOption("ar-SA", "العربية Arabic"),
+    SpeechLanguageOption("es-ES", "Español"),
+    SpeechLanguageOption("fr-FR", "Français")
+)
 
 data class SpeechUiState(
     val isListening: Boolean = false,
     val rmsNormalized: Float = 0f,
     val partialText: String = "",
+    val activeLanguageLabel: String = "Any (Auto)",
     val lastError: String? = null
 )
 
 /**
- * English-only Android SpeechRecognizer controller locked to en-US.
+ * Multi-language Android SpeechRecognizer controller supporting Auto/Any language detection
+ * (English, Urdu, Hindi, Arabic, Spanish, French, and device default) for Voice Access control.
  */
 class SpeechRecognitionController(
     private val context: Context,
@@ -31,26 +50,27 @@ class SpeechRecognitionController(
 
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    fun startListening() {
+    fun startListening(languageTag: String = "auto") {
         if (!isAvailable()) {
             _state.value = _state.value.copy(
                 isListening = false,
-                lastError = "Android Speech Recognition service is not available on this device."
+                lastError = "Speech recognition is not available on this device."
             )
             return
         }
 
         stopListening()
 
+        val langLabel = SUPPORTED_SPEECH_LANGUAGES.firstOrNull { it.tag == languageTag }?.label ?: languageTag
         val sr = SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
-                _state.value = SpeechUiState(isListening = true)
+                _state.value = SpeechUiState(isListening = true, activeLanguageLabel = langLabel)
             }
 
             override fun onBeginningOfSpeech() {
-                _state.value = _state.value.copy(isListening = true, lastError = null)
+                _state.value = _state.value.copy(isListening = true, lastError = null, activeLanguageLabel = langLabel)
             }
 
             override fun onRmsChanged(rmsdB: Float) {
@@ -69,19 +89,29 @@ class SpeechRecognitionController(
                     SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                        "Network unavailable for speech recognition"
-                    SpeechRecognizer.ERROR_NO_MATCH -> "No English speech detected. Try again."
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening timed out. Tap mic to try again."
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy"
-                    else -> "Could not recognize speech (code $error)"
+                        "Offline or weak network"
+                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Speak again."
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard. Tap mic to retry."
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Mic busy, try again."
+                    else -> "Couldn't hear speech (code $error)"
                 }
-                _state.value = SpeechUiState(isListening = false, rmsNormalized = 0f, lastError = msg)
+                _state.value = SpeechUiState(
+                    isListening = false,
+                    rmsNormalized = 0f,
+                    activeLanguageLabel = langLabel,
+                    lastError = msg
+                )
             }
 
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val transcript = matches?.firstOrNull().orEmpty().trim()
-                _state.value = SpeechUiState(isListening = false, rmsNormalized = 0f, partialText = transcript)
+                _state.value = SpeechUiState(
+                    isListening = false,
+                    rmsNormalized = 0f,
+                    partialText = transcript,
+                    activeLanguageLabel = langLabel
+                )
                 if (transcript.isNotBlank()) {
                     onFinalTranscript(transcript)
                 }
@@ -102,14 +132,25 @@ class SpeechRecognitionController(
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-US")
-            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            if (languageTag == "auto" || languageTag.isBlank()) {
+                // Multi-language / Auto-detect: never force en-US only!
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                    putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES,
+                        arrayListOf("en-US", "ur-PK", "hi-IN", "ar-SA", "es-ES", "fr-FR")
+                    )
+                }
+            } else {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+            }
         }
 
-        _state.value = SpeechUiState(isListening = true)
+        _state.value = SpeechUiState(isListening = true, activeLanguageLabel = langLabel)
         sr.startListening(intent)
     }
 

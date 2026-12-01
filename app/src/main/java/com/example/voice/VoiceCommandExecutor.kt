@@ -3,13 +3,21 @@ package com.example.voice
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.view.KeyEvent
+import com.example.accessibility.VoicePilotAccessibilityService
 import com.example.data.VoicePilotPreferences
+import com.example.security.PendingConfirmation
+import com.example.security.SafetyLevel
+import com.example.security.SafetyRunner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,11 +28,15 @@ data class CommandExecutionOutcome(
     val success: Boolean,
     val title: String,
     val detail: String,
-    val spokenFeedback: String = detail
+    val spokenFeedback: String = detail,
+    val pendingConfirmation: PendingConfirmation? = null,
+    val needsAiFallback: Boolean = false
 )
 
 /**
- * Executes parsed English voice commands using real Android system APIs and zero-permission Intents.
+ * Executes parsed multilingual Voice Access commands through SafetyRunner, AccessibilityService,
+ * system brightness/volume controls, app launcher, and multi-speed TTS.
+ * Enforces short, direct replies with NO long repeated suggestion lists.
  */
 class VoiceCommandExecutor(
     private val context: Context,
@@ -37,11 +49,17 @@ class VoiceCommandExecutor(
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSpeech: String? = null
+    private var activeBookUtteranceId: String? = null
+    private var lastSpokenText: String = ""
+    private var lastSpokenTimeMs: Long = 0L
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
-    private val _brightnessLevel = MutableStateFlow(0.65f)
+    private val _spokenWordRange = MutableStateFlow<IntRange?>(null)
+    val spokenWordRange: StateFlow<IntRange?> = _spokenWordRange.asStateFlow()
+
+    private val _brightnessLevel = MutableStateFlow(readSystemBrightnessFraction())
     val brightnessLevel: StateFlow<Float> = _brightnessLevel.asStateFlow()
 
     private val _volumePercent = MutableStateFlow(readVolumePercent())
@@ -57,76 +75,302 @@ class VoiceCommandExecutor(
         "maps" to listOf("com.google.android.apps.maps"),
         "clock" to listOf("com.google.android.deskclock", "com.android.deskclock"),
         "calculator" to listOf("com.google.android.calculator", "com.android.calculator2"),
-        "settings" to listOf("com.android.settings")
+        "settings" to listOf("com.android.settings"),
+        "instagram" to listOf("com.instagram.android"),
+        "tiktok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
+        "telegram" to listOf("org.telegram.messenger"),
+        "spotify" to listOf("com.spotify.music"),
+        "photos" to listOf("com.google.android.apps.photos"),
+        "gallery" to listOf("com.google.android.apps.photos", "com.sec.android.gallery3d", "com.android.gallery3d"),
+        "camera" to listOf("com.google.android.GoogleCamera", "com.android.camera", "com.sec.android.app.camera"),
+        "phone" to listOf("com.google.android.dialer", "com.android.dialer", "com.samsung.android.dialer"),
+        "contacts" to listOf("com.google.android.contacts", "com.android.contacts"),
+        "calendar" to listOf("com.google.android.calendar", "com.android.calendar"),
+        "play store" to listOf("com.android.vending"),
+        "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui")
     )
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale.US
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        _isSpeaking.value = true
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        _isSpeaking.value = false
+                        if (utteranceId == activeBookUtteranceId) {
+                            _spokenWordRange.value = null
+                            activeBookUtteranceId = null
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        _isSpeaking.value = false
+                        _spokenWordRange.value = null
+                    }
+
+                    override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
+                        if (utteranceId == activeBookUtteranceId && start >= 0 && end > start) {
+                            _spokenWordRange.value = start until end
+                        }
+                    }
+                })
                 ttsReady = true
                 pendingSpeech?.let { text ->
                     pendingSpeech = null
-                    speakInternal(text)
+                    speakInternal(text, trackBookRange = false)
                 }
             }
         }
     }
 
-    suspend fun execute(command: VoiceCommand): CommandExecutionOutcome {
+    suspend fun execute(
+        command: VoiceCommand,
+        rawTranscript: String = "",
+        safetyLevel: SafetyLevel = SafetyLevel.MEDIUM
+    ): CommandExecutionOutcome {
         val settings = preferences.getSnapshot()
         tts?.setSpeechRate(settings.speechRate)
 
+        val a11y = VoicePilotAccessibilityService.getInstance()
+        val activePkg = VoicePilotAccessibilityService.activePackage.value
+
+        // Shared SafetyRunner pre-check for all commands except StopReading / ConfirmAnswer
+        if (command !is VoiceCommand.StopReading && command !is VoiceCommand.ConfirmAnswer) {
+            val isMessaging = command is VoiceCommand.SendWhatsApp || command is VoiceCommand.ScheduleWhatsApp
+            val isUnsaved = when (command) {
+                is VoiceCommand.SendWhatsApp -> findSavedContact(settings, command.recipient) == null
+                is VoiceCommand.ScheduleWhatsApp -> findSavedContact(settings, command.recipient) == null
+                else -> false
+            }
+            val decision = SafetyRunner.evaluateCommand(
+                rawCommand = rawTranscript.ifBlank { command.toString() },
+                activePackage = activePkg,
+                safetyLevel = safetyLevel,
+                isMessagingAction = isMessaging,
+                isUnsavedRecipient = isUnsaved
+            )
+            if (!decision.allowed && !decision.requiresConfirmation) {
+                val blocked = CommandExecutionOutcome(
+                    success = false,
+                    title = "Blocked by Safety Guard",
+                    detail = decision.reason,
+                    spokenFeedback = decision.reason
+                )
+                maybeSpeakFeedback(settings.speakFeedbackEnabled, blocked.spokenFeedback)
+                return blocked
+            }
+            if (decision.requiresConfirmation && !isMessaging) {
+                val pending = PendingConfirmation(
+                    id = "safe_${System.currentTimeMillis()}",
+                    title = "Confirm Action",
+                    readBackPrompt = "${decision.reason} Say Yes to continue, or stay silent to cancel.",
+                    requiresMoneyGate = decision.risk == com.example.security.ActionRisk.MONEY_GATE,
+                    onConfirm = { "Confirmed." }
+                )
+                val ask = CommandExecutionOutcome(
+                    success = true,
+                    title = "Confirmation Needed",
+                    detail = pending.readBackPrompt,
+                    spokenFeedback = pending.readBackPrompt,
+                    pendingConfirmation = pending
+                )
+                maybeSpeakFeedback(settings.speakFeedbackEnabled, ask.spokenFeedback)
+                return ask
+            }
+        }
+
         val outcome = when (command) {
-            is VoiceCommand.TapTarget -> handleTapTarget(command.label)
-            is VoiceCommand.Scroll -> handleScroll(command.direction)
-            is VoiceCommand.OpenApp -> handleOpenApp(command.appName)
+            is VoiceCommand.ShowNumbers -> handleShowNumbers(a11y)
+            is VoiceCommand.HideNumbers -> {
+                a11y?.hideOverlays()
+                CommandExecutionOutcome(true, "Numbers Hidden", "Cleared number badges.", "Numbers hidden.")
+            }
+            is VoiceCommand.ShowGrid -> handleShowGrid(a11y)
+            is VoiceCommand.HideGrid -> {
+                a11y?.hideOverlays()
+                CommandExecutionOutcome(true, "Grid Hidden", "Cleared screen grid.", "Grid hidden.")
+            }
+            is VoiceCommand.ZoomGrid -> handleZoomGrid(a11y, command.cell)
+            is VoiceCommand.ResetGrid -> handleShowGrid(a11y)
+            is VoiceCommand.TapNumber -> handleTapNumber(a11y, command.number, longPress = false)
+            is VoiceCommand.LongPressNumber -> handleTapNumber(a11y, command.number, longPress = true)
+            is VoiceCommand.TapTarget -> handleTapTarget(a11y, command.label, longPress = false)
+            is VoiceCommand.LongPressTarget -> handleTapTarget(a11y, command.label, longPress = true)
+            is VoiceCommand.Scroll -> handleScroll(a11y, command.direction)
+            is VoiceCommand.SwipeHorizontal -> handleSwipeHorizontal(a11y, command.left)
+            is VoiceCommand.GoBack -> {
+                val ok = a11y?.goBackAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Went Back", "Pressed Back.", "Going back.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to go back across apps.")
+            }
+            is VoiceCommand.GoHome -> {
+                val ok = a11y?.goHomeAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Home Screen", "Went to Home screen.", "Home.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to go home.")
+            }
+            is VoiceCommand.OpenRecents -> {
+                val ok = a11y?.openRecentsAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Recent Apps", "Opened Recent Apps.", "Recent apps.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open recent apps.")
+            }
+            is VoiceCommand.OpenNotifications -> {
+                val ok = a11y?.openNotificationsAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Notifications", "Opened notification shade.", "Notifications.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open notifications.")
+            }
+            is VoiceCommand.OpenQuickSettings -> {
+                val ok = a11y?.openQuickSettingsAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Quick Settings", "Opened Quick Settings.", "Quick settings.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open quick settings.")
+            }
+            is VoiceCommand.TakeScreenshot -> {
+                val ok = a11y?.takeScreenshotAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Screenshot Taken", "Captured screenshot.", "Screenshot taken.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to take screenshots.")
+            }
+            is VoiceCommand.GoForward -> handleScroll(a11y, ScrollDirection.DOWN)
+            is VoiceCommand.CloseCurrent -> {
+                val ok = a11y?.goHomeAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Closed", "Returned to Home.", "Closed.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to close apps.")
+            }
+            is VoiceCommand.CloseAllApps -> {
+                val ok = a11y?.openRecentsAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Close Apps", "Opened Recent Apps — say \"Clear all\" to close all.", "Opened recent apps.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to close apps.")
+            }
+            is VoiceCommand.OpenPowerMenu -> {
+                val ok = a11y?.openPowerMenuAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Power Menu", "Opened power menu.", "Power menu.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open power menu.")
+            }
+            is VoiceCommand.LockPhone -> {
+                val ok = a11y?.lockPhoneAction() ?: false
+                if (ok) CommandExecutionOutcome(true, "Phone Locked", "Locked the screen.", "Locked.")
+                else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to lock the phone.")
+            }
+            is VoiceCommand.OpenSystemSetting -> handleOpenSystemSetting(command.settingKey, command.label)
+            is VoiceCommand.OpenApp -> handleOpenApp(a11y, command.appName)
             is VoiceCommand.Brightness -> handleBrightness(command.action, command.explicitPercent)
             is VoiceCommand.Volume -> handleVolume(command.action)
-            is VoiceCommand.ReadScreen -> handleReadScreen(command.bookOnly)
+            is VoiceCommand.AdjustEverything -> handleAdjustEverything(command.increase, command.maxOrMin)
+            is VoiceCommand.SetFlashlight -> handleFlashlight(command.on)
+            is VoiceCommand.MediaControl -> handleMediaControl(command.action)
+            is VoiceCommand.SetRingerMode -> handleRingerMode(command.mode)
+            is VoiceCommand.TextEditAction -> handleTextEdit(a11y, command.kind)
+            is VoiceCommand.SetSpeechLanguage -> {
+                preferences.setSpeechLanguageTag(command.languageTag)
+                CommandExecutionOutcome(
+                    success = true,
+                    title = "Language: ${command.displayLabel}",
+                    detail = "Listening language set to ${command.displayLabel}.",
+                    spokenFeedback = "Listening in ${command.displayLabel}."
+                )
+            }
+            is VoiceCommand.ReadScreen -> handleReadScreen(a11y, command.bookOnly)
+            is VoiceCommand.ExplainScreen -> handleExplainScreen(a11y)
             is VoiceCommand.StopReading -> handleStopReading()
-            is VoiceCommand.SendWhatsApp -> handleWhatsApp(command.recipient, command.message)
+            is VoiceCommand.SendWhatsApp -> prepareWhatsAppConfirmation(settings, command.recipient, command.message)
             is VoiceCommand.SearchChrome -> handleSearchChrome(command.query)
             is VoiceCommand.SearchFacebook -> handleSearchFacebook(command.query)
             is VoiceCommand.SetReminder -> handleSetReminder(command)
+            is VoiceCommand.SetTalkBack -> {
+                preferences.setSpeakFeedbackEnabled(command.enabled)
+                CommandExecutionOutcome(
+                    success = true,
+                    title = if (command.enabled) "Talk-Back ON" else "Talk-Back OFF",
+                    detail = if (command.enabled) "VoicePilot will speak replies." else "Quiet mode on.",
+                    spokenFeedback = if (command.enabled) "Talk back on." else ""
+                )
+            }
+            is VoiceCommand.SetAlwaysListening -> {
+                preferences.setAlwaysListeningEnabled(command.enabled)
+                CommandExecutionOutcome(
+                    success = true,
+                    title = if (command.enabled) "Always Listening ON" else "Always Listening OFF",
+                    detail = if (command.enabled) "Continuous hands-free mode enabled." else "Returned to tap-to-talk.",
+                    spokenFeedback = if (command.enabled) "Always listening on." else "Stopped listening."
+                )
+            }
+            is VoiceCommand.SetDrivingMode -> {
+                preferences.setDrivingModeEnabled(command.enabled)
+                CommandExecutionOutcome(
+                    success = true,
+                    title = if (command.enabled) "Driving Mode ON" else "Driving Mode OFF",
+                    detail = if (command.enabled) "Short voice-only confirmations active." else "Driving mode off."
+                )
+            }
             is VoiceCommand.NavigateTab -> {
                 onNavigateTab(command.tabKey)
                 CommandExecutionOutcome(
                     success = true,
-                    title = "Switched Screen",
-                    detail = "Opened ${command.tabKey.replaceFirstChar { it.uppercase() }} screen."
+                    title = "Opened ${command.tabKey.replaceFirstChar { it.uppercase() }}",
+                    detail = "Switched tab.",
+                    spokenFeedback = "Opened ${command.tabKey}."
                 )
             }
-            is VoiceCommand.DirectMatchOrUnknown -> handleDirectFallback(command.rawText)
+            is VoiceCommand.DirectMatchOrUnknown -> handleDirectFallback(a11y, command.rawText)
+            // Higher-level stateful commands handled in ViewModel before executor fallback
+            is VoiceCommand.GoToChapter,
+            is VoiceCommand.ScheduleWhatsApp,
+            is VoiceCommand.RememberFact,
+            is VoiceCommand.RecallMemory,
+            is VoiceCommand.ForgetFact,
+            is VoiceCommand.RunScript,
+            is VoiceCommand.ShiftTone,
+            is VoiceCommand.RunDoctor,
+            is VoiceCommand.WhySlowDiagnostics,
+            is VoiceCommand.AskSource,
+            is VoiceCommand.ConfirmAnswer,
+            is VoiceCommand.FamilyCheckIn -> CommandExecutionOutcome(
+                success = true,
+                title = "Handled",
+                detail = "Processed command."
+            )
         }
 
-        if (settings.speakFeedbackEnabled &&
-            command !is VoiceCommand.ReadScreen &&
+        if (command !is VoiceCommand.ReadScreen &&
             command !is VoiceCommand.StopReading &&
-            outcome.spokenFeedback.isNotBlank()
+            command !is VoiceCommand.SetTalkBack
         ) {
-            speakAloud(outcome.spokenFeedback)
+            maybeSpeakFeedback(settings.speakFeedbackEnabled, outcome.spokenFeedback)
         }
 
         return outcome
     }
 
-    fun speakAloud(text: String) {
-        if (text.isBlank()) return
+    fun speakAloud(text: String, trackBookRange: Boolean = false) {
+        val safe = SafetyRunner.redactSensitiveForSpeech(text).trim()
+        if (safe.isBlank()) return
+        val now = System.currentTimeMillis()
+        // Never repeat the exact same short phrase back-to-back within 3 seconds
+        if (!trackBookRange && safe.equals(lastSpokenText, ignoreCase = true) && (now - lastSpokenTimeMs) < 3000L) {
+            return
+        }
+        lastSpokenText = safe
+        lastSpokenTimeMs = now
         if (ttsReady) {
-            speakInternal(text)
+            speakInternal(safe, trackBookRange)
         } else {
-            pendingSpeech = text
+            pendingSpeech = safe
         }
     }
 
     fun stopSpeaking() {
         tts?.stop()
         _isSpeaking.value = false
+        _spokenWordRange.value = null
+        activeBookUtteranceId = null
     }
 
     fun refreshVolume() {
         _volumePercent.value = readVolumePercent()
+        _brightnessLevel.value = readSystemBrightnessFraction()
     }
 
     fun shutdown() {
@@ -135,117 +379,224 @@ class VoiceCommandExecutor(
         tts = null
     }
 
-    private fun speakInternal(text: String) {
+    private fun maybeSpeakFeedback(enabled: Boolean, text: String) {
+        if (enabled && text.isNotBlank()) {
+            speakAloud(text, trackBookRange = false)
+        }
+    }
+
+    private fun speakInternal(text: String, trackBookRange: Boolean) {
         _isSpeaking.value = true
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vp_${System.currentTimeMillis()}")
+        val id = if (trackBookRange) "vp_book_${System.currentTimeMillis()}" else "vp_${System.currentTimeMillis()}"
+        activeBookUtteranceId = if (trackBookRange) id else null
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
     }
 
-    private fun handleTapTarget(label: String): CommandExecutionOutcome {
-        val tapped = InAppScreenRegistry.findAndTap(label)
-        if (tapped != null) {
-            return CommandExecutionOutcome(
-                success = true,
-                title = "Tapped \"${tapped.label}\"",
-                detail = "Activated on-screen button \"${tapped.label}\".",
-                spokenFeedback = "Tapped ${tapped.label}"
-            )
+    private fun handleShowNumbers(a11y: VoicePilotAccessibilityService?): CommandExecutionOutcome {
+        if (a11y == null) {
+            return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to show numbers.")
         }
-
-        // If user says "tap Messages" or "tap Chrome", also check if it matches an app launcher!
-        val appResult = tryLaunchAppByName(label)
-        if (appResult != null) {
-            return appResult
-        }
-
-        return CommandExecutionOutcome(
-            success = false,
-            title = "Button Not Found",
-            detail = "Could not find \"$label\" on this screen. Try saying a visible button label or \"open $label\"."
-        )
-    }
-
-    private fun handleDirectFallback(rawText: String): CommandExecutionOutcome {
-        if (rawText.isBlank()) {
-            return CommandExecutionOutcome(false, "Didn't Catch That", "Please speak a command in English.")
-        }
-        val tapped = InAppScreenRegistry.findAndTap(rawText)
-        if (tapped != null) {
-            return CommandExecutionOutcome(
-                success = true,
-                title = "Tapped \"${tapped.label}\"",
-                detail = "Matched button \"${tapped.label}\".",
-                spokenFeedback = "Tapped ${tapped.label}"
-            )
-        }
-        return CommandExecutionOutcome(
-            success = false,
-            title = "Unknown Command",
-            detail = "Heard \"$rawText\". Try \"open Chrome\", \"brightness up\", \"volume up\", \"read screen\", or \"tap <button>\"."
-        )
-    }
-
-    private fun handleScroll(direction: ScrollDirection): CommandExecutionOutcome {
-        val scrolled = InAppScreenRegistry.performScroll(direction)
-        val label = when (direction) {
-            ScrollDirection.DOWN -> "Scrolled down"
-            ScrollDirection.UP -> "Scrolled up"
-            ScrollDirection.TOP -> "Scrolled to top"
-        }
-        return if (scrolled) {
-            CommandExecutionOutcome(true, label, "$label on the current screen.")
+        val count = a11y.showNumbersOverlay()
+        return if (count > 0) {
+            CommandExecutionOutcome(true, "Showing $count Numbers", "Say any number to tap it.", "Showing $count numbers.")
         } else {
-            CommandExecutionOutcome(false, "Scroll Unavailable", "Open a scrollable screen in VoicePilot to scroll by voice.")
+            CommandExecutionOutcome(false, "No Buttons Found", "No tappable buttons on this screen.")
         }
     }
 
-    private fun handleOpenApp(appName: String): CommandExecutionOutcome {
-        return tryLaunchAppByName(appName) ?: CommandExecutionOutcome(
+    private fun handleShowGrid(a11y: VoicePilotAccessibilityService?): CommandExecutionOutcome {
+        if (a11y == null) {
+            return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to show grid.")
+        }
+        a11y.showGridOverlay()
+        return CommandExecutionOutcome(true, "Grid Shown", "Say 1 to 9 to tap, or \"zoom 5\" for precision.", "Grid shown.")
+    }
+
+    private fun handleZoomGrid(a11y: VoicePilotAccessibilityService?, cell: Int): CommandExecutionOutcome {
+        if (a11y == null) {
+            return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to zoom the grid.")
+        }
+        val (ok, msg) = a11y.zoomGridCell(cell)
+        return CommandExecutionOutcome(ok, if (ok) "Zoomed Grid #$cell" else "Grid Zoom", msg, msg)
+    }
+
+    private fun handleTapNumber(a11y: VoicePilotAccessibilityService?, number: Int, longPress: Boolean): CommandExecutionOutcome {
+        if (a11y == null) {
+            return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to tap by number.")
+        }
+        val (ok, msg) = a11y.tapNumberOrGrid(number, longPress = longPress)
+        val title = if (ok) {
+            if (longPress) "Long Pressed #$number" else "Tapped #$number"
+        } else "Number Not Found"
+        return CommandExecutionOutcome(ok, title, msg, msg)
+    }
+
+    private fun handleTapTarget(a11y: VoicePilotAccessibilityService?, label: String, longPress: Boolean): CommandExecutionOutcome {
+        if (!longPress) {
+            val tappedInApp = InAppScreenRegistry.findAndTap(label)
+            if (tappedInApp != null) {
+                return CommandExecutionOutcome(true, "Tapped \"${tappedInApp.label}\"", "Tapped ${tappedInApp.label}.", "Tapped ${tappedInApp.label}.")
+            }
+        }
+        if (a11y != null) {
+            val (ok, msg) = a11y.tapByWords(label, longPress = longPress)
+            if (ok) {
+                val verb = if (longPress) "Long Pressed" else "Tapped"
+                return CommandExecutionOutcome(true, "$verb \"$label\"", msg, msg)
+            }
+        }
+        if (!longPress) {
+            val appResult = tryLaunchAppByName(label)
+            if (appResult != null) return appResult
+        }
+
+        return CommandExecutionOutcome(
             success = false,
-            title = "App Not Found",
-            detail = "Could not find an installed app or game named \"$appName\"."
+            title = "Not Found",
+            detail = "Could not find \"$label\" on screen."
         )
     }
 
+    private fun handleDirectFallback(a11y: VoicePilotAccessibilityService?, rawText: String): CommandExecutionOutcome {
+        if (rawText.isBlank()) {
+            return CommandExecutionOutcome(false, "Didn't Hear That", "Please speak again.")
+        }
+        val tappedInApp = InAppScreenRegistry.findAndTap(rawText)
+        if (tappedInApp != null) {
+            return CommandExecutionOutcome(true, "Tapped \"${tappedInApp.label}\"", "Tapped ${tappedInApp.label}.")
+        }
+        if (a11y != null) {
+            val (ok, msg) = a11y.tapByWords(rawText)
+            if (ok) return CommandExecutionOutcome(true, "Tapped", msg)
+        }
+        return CommandExecutionOutcome(
+            success = false,
+            title = "Thinking…",
+            detail = rawText,
+            spokenFeedback = "",
+            needsAiFallback = true
+        )
+    }
+
+    private fun handleScroll(a11y: VoicePilotAccessibilityService?, direction: ScrollDirection): CommandExecutionOutcome {
+        val inAppOk = InAppScreenRegistry.performScroll(direction)
+        val ok = inAppOk || (a11y?.scrollScreen(forward = direction == ScrollDirection.DOWN) ?: false)
+        val label = when (direction) {
+            ScrollDirection.DOWN -> "Went down"
+            ScrollDirection.UP -> "Went up"
+            ScrollDirection.TOP -> "Went to top"
+        }
+        return if (ok) {
+            CommandExecutionOutcome(true, label, "$label.", label)
+        } else {
+            CommandExecutionOutcome(false, "Cannot Scroll", "Nothing scrollable here.")
+        }
+    }
+
+    private fun handleSwipeHorizontal(a11y: VoicePilotAccessibilityService?, left: Boolean): CommandExecutionOutcome {
+        val ok = a11y?.swipeHorizontal(swipeLeft = left) ?: false
+        val dir = if (left) "left" else "right"
+        return if (ok) {
+            CommandExecutionOutcome(true, "Swiped $dir", "Swiped $dir.", "Swiped $dir.")
+        } else {
+            CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to swipe across apps.")
+        }
+    }
+
+    private fun handleOpenSystemSetting(settingKey: String, label: String): CommandExecutionOutcome {
+        val action = when (settingKey) {
+            "wifi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound" -> Settings.ACTION_SOUND_SETTINGS
+            "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+            "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+            "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+            "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            "keyboard" -> Settings.ACTION_INPUT_METHOD_SETTINGS
+            "security" -> Settings.ACTION_SECURITY_SETTINGS
+            "date" -> Settings.ACTION_DATE_SETTINGS
+            "wireless" -> Settings.ACTION_WIRELESS_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return try {
+            val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+            } else {
+                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opened $label.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Unavailable", "Could not open $label.")
+        }
+    }
+
+    /**
+     * Opens any installed app/game by name, and if no app matches, immediately opens
+     * whatever matches that text written on the current screen!
+     */
+    private fun handleOpenApp(a11y: VoicePilotAccessibilityService?, appName: String): CommandExecutionOutcome {
+        if (SafetyRunner.isBankingPackage(appName)) {
+            return CommandExecutionOutcome(false, "Blocked", "Banking apps are protected.")
+        }
+        // 1. Try launching installed app
+        tryLaunchAppByName(appName)?.let { return it }
+
+        // 2. Try tapping matching text inside VoicePilot
+        val tappedInApp = InAppScreenRegistry.findAndTap(appName)
+        if (tappedInApp != null) {
+            return CommandExecutionOutcome(true, "Opened \"${tappedInApp.label}\"", "Opened ${tappedInApp.label}.", "Opened ${tappedInApp.label}.")
+        }
+
+        // 3. Try opening ANYTHING written with those words on the current screen across any app!
+        if (a11y != null) {
+            val (ok, msg) = a11y.tapByWords(appName, longPress = false)
+            if (ok) return CommandExecutionOutcome(true, "Opened \"$appName\"", msg, msg)
+        }
+
+        return CommandExecutionOutcome(
+            success = false,
+            title = "Not Found",
+            detail = "Not found: \"$appName\".",
+            spokenFeedback = "Not found."
+        )
+    }
+
+    /**
+     * 4-step app-opening engine:
+     * 1) Known aliases -> 2) Exact launcher label -> 3) Prefix/contains/token fuzzy match -> 4) Category Intent fallback
+     */
     private fun tryLaunchAppByName(rawQuery: String): CommandExecutionOutcome? {
         val query = rawQuery.trim().lowercase()
         if (query.isBlank()) return null
 
-        // Special-case system Settings
-        if (query == "settings" || query == "device settings") {
-            val intent = Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return CommandExecutionOutcome(true, "Opened Settings", "Launched Android Settings.")
+        if (query == "settings" || query == "device settings" || query == "سیٹنگز") {
+            context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return CommandExecutionOutcome(true, "Opened Settings", "Opened Settings.", "Opening Settings.")
         }
 
-        // 1. Check known aliases first
         val pm = context.packageManager
+
+        // Step 1: Known aliases
         val knownCandidates = knownAppPackages.entries.firstOrNull { (key, _) ->
             query == key || query.contains(key)
         }?.value.orEmpty()
-
         for (pkg in knownCandidates) {
-            val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launchIntent)
-                val appLabel = try {
-                    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-                } catch (_: Exception) {
-                    rawQuery.replaceFirstChar { it.uppercase() }
-                }
-                return CommandExecutionOutcome(
-                    success = true,
-                    title = "Opened $appLabel",
-                    detail = "Launched $appLabel by voice.",
-                    spokenFeedback = "Opening $appLabel"
-                )
+            val launch = pm.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(launch)
+                val label = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
+                    .getOrDefault(rawQuery.replaceFirstChar { it.uppercase() })
+                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opening $label.")
             }
         }
 
-        // 2. Query launchable apps via targeted launcher <queries> intent filter
-        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
+        // Step 2 & 3: Query all installed launchable apps & games
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
         val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0))
         } else {
@@ -253,38 +604,58 @@ class VoiceCommandExecutor(
             pm.queryIntentActivities(mainIntent, 0)
         }
 
-        val matched = resolveInfos.firstOrNull { info ->
-            info.loadLabel(pm).toString().equals(query, ignoreCase = true)
-        } ?: resolveInfos.firstOrNull { info ->
-            val label = info.loadLabel(pm).toString().lowercase()
-            label.contains(query) || query.contains(label)
+        val exact = resolveInfos.firstOrNull { it.loadLabel(pm).toString().equals(query, ignoreCase = true) }
+        val startsWith = exact ?: resolveInfos.firstOrNull {
+            it.loadLabel(pm).toString().lowercase().startsWith(query)
         }
-
-        if (matched != null) {
-            val pkg = matched.activityInfo.packageName
-            val launchIntent = pm.getLaunchIntentForPackage(pkg)
-            if (launchIntent != null) {
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launchIntent)
-                val label = matched.loadLabel(pm).toString()
-                return CommandExecutionOutcome(
-                    success = true,
-                    title = "Opened $label",
-                    detail = "Launched $label by voice.",
-                    spokenFeedback = "Opening $label"
-                )
+        val queryTokens = query.split(Regex("\\s+")).filter { it.length >= 2 }
+        val fuzzy = startsWith ?: resolveInfos.firstOrNull { info ->
+            val lbl = info.loadLabel(pm).toString().lowercase()
+            lbl.contains(query) || query.contains(lbl) ||
+                (queryTokens.isNotEmpty() && queryTokens.all { tok -> lbl.contains(tok) })
+        }
+        if (fuzzy != null) {
+            val pkg = fuzzy.activityInfo.packageName
+            if (SafetyRunner.isBankingPackage(pkg)) {
+                return CommandExecutionOutcome(false, "Blocked", "Banking apps are protected forever.")
+            }
+            val launch = pm.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(launch)
+                val label = fuzzy.loadLabel(pm).toString()
+                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opening $label.")
             }
         }
 
-        // 3. Fallback for Messages via standard SMS intent
-        if (query.contains("message") || query.contains("sms")) {
-            val smsIntent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_APP_MESSAGING)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (smsIntent.resolveActivity(pm) != null) {
-                context.startActivity(smsIntent)
-                return CommandExecutionOutcome(true, "Opened Messages", "Launched your messaging app.")
+        // Step 4: Standard Android category intents
+        val categoryIntent: Pair<String, Intent>? = when {
+            query.contains("message") || query.contains("sms") ->
+                "Messages" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING)
+            query.contains("browser") || query.contains("internet") ->
+                "Browser" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)
+            query.contains("mail") || query.contains("email") ->
+                "Email" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_EMAIL)
+            query.contains("music") ->
+                "Music" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC)
+            query.contains("calculator") ->
+                "Calculator" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALCULATOR)
+            query.contains("calendar") ->
+                "Calendar" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR)
+            query.contains("contact") ->
+                "Contacts" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CONTACTS)
+            query.contains("map") ->
+                "Maps" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MAPS)
+            query.contains("gallery") || query.contains("photo") ->
+                "Gallery" to Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY)
+            else -> null
+        }
+        if (categoryIntent != null) {
+            val (label, intent) = categoryIntent
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent.resolveActivity(pm) != null) {
+                context.startActivity(intent)
+                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opening $label.")
             }
         }
 
@@ -300,15 +671,45 @@ class VoiceCommandExecutor(
             action == LevelAction.DOWN -> (current - 0.18f).coerceAtLeast(0.08f)
             else -> (current + 0.18f).coerceAtMost(1.0f)
         }
-        _brightnessLevel.value = next
-        onBrightnessChange(next)
+        val wroteSystem = applyBrightnessFraction(next)
         val pct = (next * 100).toInt()
-        return CommandExecutionOutcome(
-            success = true,
-            title = "Brightness $pct%",
-            detail = "Set screen brightness to $pct%.",
-            spokenFeedback = "Brightness set to $pct percent"
-        )
+        val detail = if (wroteSystem) {
+            "System brightness set to $pct%."
+        } else {
+            "Brightness set to $pct% (grant System Brightness in Setup for all apps)."
+        }
+        return CommandExecutionOutcome(true, "Brightness $pct%", detail, "Brightness $pct percent.")
+    }
+
+    private fun applyBrightnessFraction(fraction: Float): Boolean {
+        val clamped = fraction.coerceIn(0.08f, 1.0f)
+        _brightnessLevel.value = clamped
+        onBrightnessChange(clamped)
+        return try {
+            if (Settings.System.canWrite(context)) {
+                Settings.System.putInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+                val sysVal = (clamped * 255f).toInt().coerceIn(15, 255)
+                Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, sysVal)
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun readSystemBrightnessFraction(): Float {
+        return try {
+            val raw = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 165)
+            (raw / 255f).coerceIn(0.08f, 1.0f)
+        } catch (_: Exception) {
+            0.65f
+        }
     }
 
     private fun handleVolume(action: LevelAction): CommandExecutionOutcome {
@@ -322,86 +723,217 @@ class VoiceCommandExecutor(
                 audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
                 audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, 0)
             }
-            LevelAction.MAX -> {
-                val maxVol = audioManager.getStreamMaxVolume(stream)
-                audioManager.setStreamVolume(stream, maxVol, AudioManager.FLAG_SHOW_UI)
-            }
-            LevelAction.MUTE -> {
-                audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
-            }
-            LevelAction.UNMUTE -> {
-                audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
-            }
-            LevelAction.MIN -> {
-                audioManager.setStreamVolume(stream, 1, AudioManager.FLAG_SHOW_UI)
-            }
+            LevelAction.MAX -> audioManager.setStreamVolume(stream, audioManager.getStreamMaxVolume(stream), AudioManager.FLAG_SHOW_UI)
+            LevelAction.MUTE -> audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+            LevelAction.UNMUTE -> audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+            LevelAction.MIN -> audioManager.setStreamVolume(stream, 1, AudioManager.FLAG_SHOW_UI)
         }
         val pct = readVolumePercent()
         _volumePercent.value = pct
         return CommandExecutionOutcome(
             success = true,
             title = "Volume $pct%",
-            detail = "Adjusted media volume to $pct%.",
-            spokenFeedback = if (action == LevelAction.MUTE) "" else "Volume $pct percent"
+            detail = "Volume $pct%.",
+            spokenFeedback = if (action == LevelAction.MUTE) "" else "Volume $pct percent."
         )
     }
 
-    private fun handleReadScreen(bookOnly: Boolean): CommandExecutionOutcome {
+    /**
+     * Handles "increase everything" / "decrease everything" / "max everything" by adjusting
+     * screen brightness, media volume, and ringtone volume together.
+     */
+    private fun handleAdjustEverything(increase: Boolean, maxOrMin: Boolean): CommandExecutionOutcome {
+        val nextBrightness = when {
+            increase && maxOrMin -> 1.0f
+            !increase && maxOrMin -> 0.12f
+            increase -> (_brightnessLevel.value + 0.22f).coerceAtMost(1.0f)
+            else -> (_brightnessLevel.value - 0.22f).coerceAtLeast(0.10f)
+        }
+        applyBrightnessFraction(nextBrightness)
+
+        val streams = listOf(AudioManager.STREAM_MUSIC, AudioManager.STREAM_RING)
+        for (stream in streams) {
+            runCatching {
+                when {
+                    increase && maxOrMin ->
+                        audioManager.setStreamVolume(stream, audioManager.getStreamMaxVolume(stream), AudioManager.FLAG_SHOW_UI)
+                    !increase && maxOrMin ->
+                        audioManager.setStreamVolume(stream, 1, AudioManager.FLAG_SHOW_UI)
+                    increase -> {
+                        audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                        audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, 0)
+                    }
+                    else -> {
+                        audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                        audioManager.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, 0)
+                    }
+                }
+            }
+        }
+        val volPct = readVolumePercent()
+        _volumePercent.value = volPct
+        val brightPct = (nextBrightness * 100).toInt()
+        val verb = when {
+            increase && maxOrMin -> "Maxed Everything"
+            !increase && maxOrMin -> "Minimized Everything"
+            increase -> "Increased Everything"
+            else -> "Decreased Everything"
+        }
+        val msg = "Brightness $brightPct%, Volume $volPct%."
+        return CommandExecutionOutcome(true, verb, msg, "$verb. $msg")
+    }
+
+    private fun handleFlashlight(turnOn: Boolean): CommandExecutionOutcome {
+        return try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (cameraId == null) {
+                CommandExecutionOutcome(false, "No Flashlight", "No flashlight available on this device.")
+            } else {
+                cm.setTorchMode(cameraId, turnOn)
+                val label = if (turnOn) "Flashlight ON" else "Flashlight OFF"
+                CommandExecutionOutcome(true, label, "$label.", label)
+            }
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Flashlight Busy", "Could not toggle flashlight right now.")
+        }
+    }
+
+    private fun handleMediaControl(action: MediaAction): CommandExecutionOutcome {
+        val keyCode = when (action) {
+            MediaAction.PLAY_PAUSE -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            MediaAction.NEXT -> KeyEvent.KEYCODE_MEDIA_NEXT
+            MediaAction.PREVIOUS -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            MediaAction.STOP -> KeyEvent.KEYCODE_MEDIA_STOP
+        }
+        return try {
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            val label = when (action) {
+                MediaAction.PLAY_PAUSE -> "Toggled Play/Pause"
+                MediaAction.NEXT -> "Next Track"
+                MediaAction.PREVIOUS -> "Previous Track"
+                MediaAction.STOP -> "Stopped Media"
+            }
+            CommandExecutionOutcome(true, label, "$label.", label)
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Media Unavailable", "No active media player found.")
+        }
+    }
+
+    private fun handleRingerMode(mode: RingerTarget): CommandExecutionOutcome {
+        return try {
+            val target = when (mode) {
+                RingerTarget.SILENT -> AudioManager.RINGER_MODE_SILENT
+                RingerTarget.VIBRATE -> AudioManager.RINGER_MODE_VIBRATE
+                RingerTarget.NORMAL -> AudioManager.RINGER_MODE_NORMAL
+            }
+            audioManager.ringerMode = target
+            val label = when (mode) {
+                RingerTarget.SILENT -> "Silent Mode"
+                RingerTarget.VIBRATE -> "Vibrate Mode"
+                RingerTarget.NORMAL -> "Normal Ring Mode"
+            }
+            CommandExecutionOutcome(true, label, "Switched to $label.", if (mode == RingerTarget.SILENT) "" else label)
+        } catch (_: SecurityException) {
+            CommandExecutionOutcome(false, "DND Permission Needed", "Android requires Do Not Disturb access for full Silent mode.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Ringer Unavailable", "Could not change ringer mode.")
+        }
+    }
+
+    private fun handleTextEdit(a11y: VoicePilotAccessibilityService?, kind: String): CommandExecutionOutcome {
+        if (a11y == null) {
+            return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to edit text across apps.")
+        }
+        val (ok, msg) = a11y.performFocusedTextEdit(kind)
+        return CommandExecutionOutcome(ok, if (ok) "Text Updated" else "Edit Unavailable", msg, msg)
+    }
+
+    private fun handleReadScreen(a11y: VoicePilotAccessibilityService?, bookOnly: Boolean): CommandExecutionOutcome {
         val bookText = InAppScreenRegistry.getBookText()
         val textToRead = if (bookOnly && bookText.isNotBlank()) {
             bookText
         } else {
-            val screenText = InAppScreenRegistry.getCurrentScreenText()
-            if (screenText.isNotBlank()) screenText else bookText
+            val a11yText = a11y?.collectReadableScreenText().orEmpty()
+            val inAppText = InAppScreenRegistry.getCurrentScreenText()
+            when {
+                a11yText.isNotBlank() && VoicePilotAccessibilityService.activePackage.value != context.packageName -> a11yText
+                inAppText.isNotBlank() -> inAppText
+                else -> bookText
+            }
         }
-
         if (textToRead.isBlank()) {
-            return CommandExecutionOutcome(
-                success = false,
-                title = "Nothing to Read",
-                detail = "Open the Reader or Voice Hub screen so VoicePilot can read the text aloud."
-            )
+            return CommandExecutionOutcome(false, "Nothing to Read", "No readable text found.")
         }
-
-        speakAloud(textToRead)
+        speakAloud(textToRead, trackBookRange = bookOnly)
         return CommandExecutionOutcome(
             success = true,
-            title = if (bookOnly) "Reading Book Aloud" else "Reading Screen Aloud",
-            detail = "Reading ${textToRead.split(Regex("\\s+")).size} words in English. Say \"stop reading\" anytime.",
+            title = if (bookOnly) "Reading Audiobook" else "Reading Screen",
+            detail = "Reading aloud. Say \"stop reading\" anytime.",
             spokenFeedback = ""
         )
+    }
+
+    private fun handleExplainScreen(a11y: VoicePilotAccessibilityService?): CommandExecutionOutcome {
+        val buttons = a11y?.refreshScreenNodes().orEmpty()
+        return if (buttons.isNotEmpty()) {
+            val topLabels = buttons.take(6).joinToString(", ") { it.label }
+            val summary = "I see ${buttons.size} buttons, including $topLabels."
+            CommandExecutionOutcome(true, "Screen Summary", summary, summary)
+        } else {
+            val text = InAppScreenRegistry.getCurrentScreenText().take(180)
+            val summary = text.ifBlank { "Turn on Accessibility to explain other apps." }
+            CommandExecutionOutcome(true, "Screen Summary", summary, summary)
+        }
     }
 
     private fun handleStopReading(): CommandExecutionOutcome {
         stopSpeaking()
+        return CommandExecutionOutcome(true, "Stopped Reading", "Stopped.", "")
+    }
+
+    private fun prepareWhatsAppConfirmation(
+        settings: com.example.data.VoicePilotSettings,
+        recipient: String,
+        message: String
+    ): CommandExecutionOutcome {
+        val contact = findSavedContact(settings, recipient)
+        val scamNote = if (contact == null) {
+            "This contact is not in your saved list."
+        } else null
+        val prompt = buildString {
+            append("Send WhatsApp to ${contact?.name ?: recipient}: \"$message\". ")
+            if (scamNote != null) append("$scamNote ")
+            append("Say Yes to send, or stay silent to cancel.")
+        }
+        val pending = PendingConfirmation(
+            id = "wa_${System.currentTimeMillis()}",
+            title = "Read-Back Before Send",
+            readBackPrompt = prompt,
+            scamWarning = scamNote,
+            onConfirm = {
+                launchWhatsAppConfirmed(contact?.name ?: recipient, contact?.phoneNumber, message)
+            }
+        )
         return CommandExecutionOutcome(
             success = true,
-            title = "Stopped Reading",
-            detail = "Speech playback stopped.",
-            spokenFeedback = ""
+            title = "Confirm WhatsApp",
+            detail = prompt,
+            spokenFeedback = prompt,
+            pendingConfirmation = pending
         )
     }
 
-    private suspend fun handleWhatsApp(recipient: String, message: String): CommandExecutionOutcome {
-        val settings = preferences.getSnapshot()
-        val matchedContact = settings.quickContacts.firstOrNull {
-            it.name.equals(recipient, ignoreCase = true) ||
-                it.name.lowercase().contains(recipient.lowercase())
-        }
+    fun launchWhatsAppConfirmed(recipient: String, phone: String?, message: String): String {
         val encodedMsg = URLEncoder.encode(message, "UTF-8")
-
         return try {
-            if (matchedContact != null) {
-                val digits = matchedContact.phoneNumber.filter { it.isDigit() }
+            if (!phone.isNullOrBlank()) {
+                val digits = phone.filter { it.isDigit() }
                 val uri = Uri.parse("https://wa.me/$digits?text=$encodedMsg")
-                val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(intent)
-                CommandExecutionOutcome(
-                    success = true,
-                    title = "WhatsApp to ${matchedContact.name}",
-                    detail = "Opened WhatsApp chat with ${matchedContact.name}: \"$message\"",
-                    spokenFeedback = "Opening WhatsApp message to ${matchedContact.name}"
-                )
+                context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } else {
                 val waSend = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
@@ -415,21 +947,18 @@ class VoiceCommandExecutor(
                     val webUri = Uri.parse("https://api.whatsapp.com/send?text=$encodedMsg")
                     context.startActivity(Intent(Intent.ACTION_VIEW, webUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
-                CommandExecutionOutcome(
-                    success = true,
-                    title = "WhatsApp Draft Ready",
-                    detail = "Prepared WhatsApp message for $recipient: \"$message\". Add $recipient in Quick Contacts for 1-step direct chat.",
-                    spokenFeedback = "Opened WhatsApp with your message for $recipient"
-                )
             }
-        } catch (e: Exception) {
-            CommandExecutionOutcome(
-                success = false,
-                title = "WhatsApp Unavailable",
-                detail = "Could not open WhatsApp: ${e.localizedMessage ?: "app not installed"}."
-            )
+            "Opened WhatsApp for $recipient."
+        } catch (_: Exception) {
+            "WhatsApp could not be opened."
         }
     }
+
+    private fun findSavedContact(settings: com.example.data.VoicePilotSettings, recipient: String) =
+        settings.quickContacts.firstOrNull {
+            it.name.equals(recipient, ignoreCase = true) ||
+                it.name.lowercase().contains(recipient.lowercase())
+        }
 
     private fun handleSearchChrome(query: String): CommandExecutionOutcome {
         val encoded = URLEncoder.encode(query, "UTF-8")
@@ -444,14 +973,9 @@ class VoiceCommandExecutor(
             } else {
                 context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            CommandExecutionOutcome(
-                success = true,
-                title = "Chrome Search",
-                detail = "Searching Chrome for \"$query\".",
-                spokenFeedback = "Searching Chrome for $query"
-            )
-        } catch (e: Exception) {
-            CommandExecutionOutcome(false, "Browser Unavailable", "Could not open Chrome search.")
+            CommandExecutionOutcome(true, "Chrome Search", "Searching Chrome for \"$query\".", "Searching Chrome for $query.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Browser Unavailable", "Could not open Chrome.")
         }
     }
 
@@ -460,21 +984,14 @@ class VoiceCommandExecutor(
         val uri = Uri.parse("https://www.facebook.com/search/top/?q=$encoded")
         return try {
             context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            CommandExecutionOutcome(
-                success = true,
-                title = "Facebook Search",
-                detail = "Searching Facebook for \"$query\".",
-                spokenFeedback = "Searching Facebook for $query"
-            )
-        } catch (e: Exception) {
-            CommandExecutionOutcome(false, "Facebook Unavailable", "Could not open Facebook search.")
+            CommandExecutionOutcome(true, "Facebook Search", "Searching Facebook for \"$query\".", "Searching Facebook for $query.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Facebook Unavailable", "Could not open Facebook.")
         }
     }
 
     private suspend fun handleSetReminder(cmd: VoiceCommand.SetReminder): CommandExecutionOutcome {
         preferences.addReminder(cmd.title, cmd.timeLabel)
-
-        // Also trigger Android system Clock alarm/timer if a time or delay was spoken
         try {
             when {
                 cmd.delayMinutes != null -> {
@@ -484,9 +1001,7 @@ class VoiceCommandExecutor(
                         putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    if (timerIntent.resolveActivity(context.packageManager) != null) {
-                        context.startActivity(timerIntent)
-                    }
+                    if (timerIntent.resolveActivity(context.packageManager) != null) context.startActivity(timerIntent)
                 }
                 cmd.hour24 != null -> {
                     val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
@@ -496,21 +1011,12 @@ class VoiceCommandExecutor(
                         putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    if (alarmIntent.resolveActivity(context.packageManager) != null) {
-                        context.startActivity(alarmIntent)
-                    }
+                    if (alarmIntent.resolveActivity(context.packageManager) != null) context.startActivity(alarmIntent)
                 }
             }
         } catch (_: Exception) {
-            // Reminder is already persisted safely in VoicePilot
         }
-
-        return CommandExecutionOutcome(
-            success = true,
-            title = "Reminder Saved",
-            detail = "\"${cmd.title}\" (${cmd.timeLabel}).",
-            spokenFeedback = "Reminder saved: ${cmd.title}, ${cmd.timeLabel}"
-        )
+        return CommandExecutionOutcome(true, "Reminder Saved", "\"${cmd.title}\" (${cmd.timeLabel}).", "Reminder saved: ${cmd.title}.")
     }
 
     private fun readVolumePercent(): Int {

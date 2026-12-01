@@ -1,0 +1,94 @@
+package com.example.ime
+
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+
+/**
+ * Premium visual theme palettes for the VoicePilot Pro English Keyboard.
+ */
+enum class KeyboardThemeStyle(
+    val id: String,
+    val displayName: String,
+    val bgColor: Int,
+    val toolbarBgColor: Int,
+    val keyBgColor: Int,
+    val keyBorderColor: Int,
+    val specialKeyBgColor: Int,
+    val accentBgColor: Int,
+    val listeningBgColor: Int,
+    val keyTextColor: Int,
+    val mutedTextColor: Int,
+    val accentTextColor: Int,
+    val mintAccentColor: Int
+) {
+    COBALT_GLASS(
+        id = "cobalt",
+        displayName = "Cobalt Glass",
+        bgColor = Color.parseColor("#080F1E"),
+        toolbarBgColor = Color.parseColor("#0F1A30"),
+        keyBgColor = Color.parseColor("#182640"),
+        keyBorderColor = Color.parseColor("#283B5E"),
+        specialKeyBgColor = Color.parseColor("#111C31"),
+        accentBgColor = Color.parseColor("#2563EB"),
+        listeningBgColor = Color.parseColor("#EF4444"),
+        keyTextColor = Color.parseColor("#F8FAFC"),
+        mutedTextColor = Color.parseColor("#94A3B8"),
+        accentTextColor = Color.parseColor("#93C5FD"),
+        mintAccentColor = Color.parseColor("#34D399")
+    ),
+    AMOLED_OBSIDIAN(
+        id = "amoled",
+        displayName = "AMOLED Black",
+        bgColor = Color.parseColor("#000000"),
+        toolbarBgColor = Color.parseColor("#0B0D12"),
+        keyBgColor = Color.parseColor("#181B22"),
+        keyBorderColor = Color.parseColor("#272C37"),
+        specialKeyBgColor = Color.parseColor("#101218"),
+        accentBgColor = Color.parseColor("#0284C7"),
+        listeningBgColor = Color.parseColor("#DC2626"),
+        keyTextColor = Color.parseColor("#FFFFFF"),
+        mutedTextColor = Color.parseColor("#9CA3AF"),
+        accentTextColor = Color.parseColor("#38BDF8"),
+        mintAccentColor = Color.parseColor("#10B981")
+    ),
+    DAYLIGHT_MINIMAL(
+        id = "daylight",
+        displayName = "Daylight Frost",
+        bgColor = Color.parseColor("#E6ECF5"),
+        toolbarBgColor = Color.parseColor("#DAE3F0"),
+        keyBgColor = Color.parseColor("#FFFFFF"),
+        keyBorderColor = Color.parseColor("#CBD5E1"),
+        specialKeyBgColor = Color.parseColor("#CFD9E8"),
+        accentBgColor = Color.parseColor("#2563EB"),
+        listeningBgColor = Color.parseColor("#EF4444"),
+        keyTextColor = Color.parseColor("#0F172A"),
+        mutedTextColor = Color.parseColor("#475569"),
+        accentTextColor = Color.parseColor("#1D4ED8"),
+        mintAccentColor = Color.parseColor("#059669")
+    );
+
+    fun next(): KeyboardThemeStyle {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+
+    fun roundedDrawable(
+        fillColor: Int,
+        radiusDp: Float,
+        density: Float,
+        strokeColor: Int? = null,
+        strokeWidthDp: Float = 1f
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = radiusDp * density
+        setColor(fillColor)
+        if (strokeColor != null) {
+            setStroke((strokeWidthDp * density).toInt().coerceAtLeast(1), strokeColor)
+        }
+    }
+
+    companion object {
+        fun fromId(id: String): KeyboardThemeStyle =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: COBALT_GLASS
+    }
+}

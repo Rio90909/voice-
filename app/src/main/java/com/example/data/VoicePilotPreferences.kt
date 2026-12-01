@@ -37,7 +37,15 @@ data class VoicePilotSettings(
     val ownerThreshold: Float = 0.72f,
     val ownerPassphrase: String = "",
     val grammarFixEnabled: Boolean = true,
+    val incognitoKeyboard: Boolean = false,
+    val keyboardTheme: String = "cobalt",
+    val keyboardSentenceMode: String = "NATURAL",
+    val keyboardHapticsEnabled: Boolean = true,
     val speakFeedbackEnabled: Boolean = true,
+    val alwaysListeningEnabled: Boolean = false,
+    val drivingModeEnabled: Boolean = false,
+    val offlineOnlyMode: Boolean = false,
+    val speechLanguageTag: String = "auto",
     val speechRate: Float = 1.0f,
     val reminders: List<ReminderItem> = emptyList(),
     val quickContacts: List<QuickContact> = emptyList()
@@ -55,7 +63,15 @@ class VoicePilotPreferences(private val context: Context) {
         val OWNER_THRESHOLD = floatPreferencesKey("owner_threshold")
         val OWNER_PASSPHRASE = stringPreferencesKey("owner_passphrase")
         val GRAMMAR_FIX_ENABLED = booleanPreferencesKey("grammar_fix_enabled")
+        val INCOGNITO_KEYBOARD = booleanPreferencesKey("incognito_keyboard")
+        val KEYBOARD_THEME = stringPreferencesKey("keyboard_theme")
+        val KEYBOARD_SENTENCE_MODE = stringPreferencesKey("keyboard_sentence_mode")
+        val KEYBOARD_HAPTICS = booleanPreferencesKey("keyboard_haptics_enabled")
         val SPEAK_FEEDBACK_ENABLED = booleanPreferencesKey("speak_feedback_enabled")
+        val ALWAYS_LISTENING = booleanPreferencesKey("always_listening_enabled")
+        val DRIVING_MODE = booleanPreferencesKey("driving_mode_enabled")
+        val OFFLINE_ONLY_MODE = booleanPreferencesKey("offline_only_mode")
+        val SPEECH_LANGUAGE_TAG = stringPreferencesKey("speech_language_tag")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val REMINDERS = stringPreferencesKey("reminders_serialized")
         val QUICK_CONTACTS = stringPreferencesKey("quick_contacts_serialized")
@@ -69,7 +85,15 @@ class VoicePilotPreferences(private val context: Context) {
             ownerThreshold = prefs[Keys.OWNER_THRESHOLD] ?: 0.72f,
             ownerPassphrase = prefs[Keys.OWNER_PASSPHRASE].orEmpty(),
             grammarFixEnabled = prefs[Keys.GRAMMAR_FIX_ENABLED] ?: true,
+            incognitoKeyboard = prefs[Keys.INCOGNITO_KEYBOARD] ?: false,
+            keyboardTheme = prefs[Keys.KEYBOARD_THEME] ?: "cobalt",
+            keyboardSentenceMode = prefs[Keys.KEYBOARD_SENTENCE_MODE] ?: "NATURAL",
+            keyboardHapticsEnabled = prefs[Keys.KEYBOARD_HAPTICS] ?: true,
             speakFeedbackEnabled = prefs[Keys.SPEAK_FEEDBACK_ENABLED] ?: true,
+            alwaysListeningEnabled = prefs[Keys.ALWAYS_LISTENING] ?: false,
+            drivingModeEnabled = prefs[Keys.DRIVING_MODE] ?: false,
+            offlineOnlyMode = prefs[Keys.OFFLINE_ONLY_MODE] ?: false,
+            speechLanguageTag = prefs[Keys.SPEECH_LANGUAGE_TAG] ?: "auto",
             speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
             reminders = decodeReminders(prefs[Keys.REMINDERS].orEmpty()),
             quickContacts = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
@@ -97,39 +121,55 @@ class VoicePilotPreferences(private val context: Context) {
     }
 
     suspend fun setOwnerLockEnabled(enabled: Boolean) {
-        context.voicePilotDataStore.edit { prefs ->
-            prefs[Keys.OWNER_LOCK_ENABLED] = enabled
-        }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.OWNER_LOCK_ENABLED] = enabled }
     }
 
     suspend fun setOwnerThreshold(threshold: Float) {
-        context.voicePilotDataStore.edit { prefs ->
-            prefs[Keys.OWNER_THRESHOLD] = threshold.coerceIn(0.60f, 0.90f)
-        }
-    }
-
-    suspend fun setOwnerPassphrase(passphrase: String) {
-        context.voicePilotDataStore.edit { prefs ->
-            prefs[Keys.OWNER_PASSPHRASE] = passphrase.trim().lowercase()
-        }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.OWNER_THRESHOLD] = threshold.coerceIn(0.60f, 0.90f) }
     }
 
     suspend fun setGrammarFixEnabled(enabled: Boolean) {
-        context.voicePilotDataStore.edit { prefs ->
-            prefs[Keys.GRAMMAR_FIX_ENABLED] = enabled
-        }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.GRAMMAR_FIX_ENABLED] = enabled }
+    }
+
+    suspend fun setIncognitoKeyboard(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.INCOGNITO_KEYBOARD] = enabled }
+    }
+
+    suspend fun setKeyboardTheme(themeId: String) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.KEYBOARD_THEME] = themeId }
+    }
+
+    suspend fun setKeyboardSentenceMode(modeName: String) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.KEYBOARD_SENTENCE_MODE] = modeName }
+    }
+
+    suspend fun setKeyboardHapticsEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.KEYBOARD_HAPTICS] = enabled }
     }
 
     suspend fun setSpeakFeedbackEnabled(enabled: Boolean) {
-        context.voicePilotDataStore.edit { prefs ->
-            prefs[Keys.SPEAK_FEEDBACK_ENABLED] = enabled
-        }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.SPEAK_FEEDBACK_ENABLED] = enabled }
+    }
+
+    suspend fun setAlwaysListeningEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.ALWAYS_LISTENING] = enabled }
+    }
+
+    suspend fun setDrivingModeEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.DRIVING_MODE] = enabled }
+    }
+
+    suspend fun setOfflineOnlyMode(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.OFFLINE_ONLY_MODE] = enabled }
+    }
+
+    suspend fun setSpeechLanguageTag(tag: String) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.SPEECH_LANGUAGE_TAG] = tag.ifBlank { "auto" } }
     }
 
     suspend fun setSpeechRate(rate: Float) {
-        context.voicePilotDataStore.edit { prefs ->
-            prefs[Keys.SPEECH_RATE] = rate.coerceIn(0.6f, 1.8f)
-        }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.SPEECH_RATE] = rate.coerceIn(0.6f, 2.0f) }
     }
 
     suspend fun addReminder(title: String, timeLabel: String) {

@@ -1,0 +1,410 @@
+package com.example.firebase
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.PowerManager
+import android.util.Log
+import com.example.security.KeystoreCryptoManager
+import com.example.voice.EnglishGrammarFixer
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.generationConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+private const val TAG = "VoicePilotAiBrain"
+
+enum class ByokProvider(
+    val id: String,
+    val displayName: String,
+    val testEndpoint: String,
+    val chatEndpoint: String,
+    val defaultModel: String
+) {
+    GEMINI_AI_LOGIC(
+        id = "firebase_gemini",
+        displayName = "Gemini (Firebase AI Logic — Built-In)",
+        testEndpoint = "",
+        chatEndpoint = "",
+        defaultModel = "gemini-3.8-flash"
+    ),
+    OPENAI(
+        id = "openai",
+        displayName = "OpenAI (GPT)",
+        testEndpoint = "https://api.openai.com/v1/models",
+        chatEndpoint = "https://api.openai.com/v1/chat/completions",
+        defaultModel = "gpt-4o-mini"
+    ),
+    OPENROUTER(
+        id = "openrouter",
+        displayName = "OpenRouter",
+        testEndpoint = "https://openrouter.ai/api/v1/models",
+        chatEndpoint = "https://openrouter.ai/api/v1/chat/completions",
+        defaultModel = "google/gemini-2.0-flash-001"
+    ),
+    GROQ(
+        id = "groq",
+        displayName = "Groq",
+        testEndpoint = "https://api.groq.com/openai/v1/models",
+        chatEndpoint = "https://api.groq.com/openai/v1/chat/completions",
+        defaultModel = "llama-3.1-8b-instant"
+    ),
+    HUGGINGFACE(
+        id = "huggingface",
+        displayName = "Hugging Face",
+        testEndpoint = "https://huggingface.co/api/whoami-v2",
+        chatEndpoint = "https://router.huggingface.co/v1/chat/completions",
+        defaultModel = "meta-llama/Llama-3.2-3B-Instruct"
+    )
+}
+
+data class AiBrainDecision(
+    val reply: String,
+    val modelUsed: String,
+    val confidence: Double,
+    val suggestedAction: String,
+    val target: String,
+    val offlineFallback: Boolean = false,
+    val thermalCooldown: Boolean = false,
+    val sourceNote: String = ""
+)
+
+data class ProviderTestResult(
+    val success: Boolean,
+    val message: String,
+    val latencyMs: Long
+)
+
+/**
+ * Multi-tier AI Brain powered by Firebase AI Logic (no raw Gemini API key in APK),
+ * with automatic model selection (gemini-3.5-flash-lite vs gemini-3.8-flash),
+ * thermal cool-down switching, encrypted BYOK failover, and spoken offline fallback.
+ */
+class VoicePilotAiBrain(private val context: Context) {
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val decisionSchema = Schema.obj(
+        properties = mapOf(
+            "reply" to Schema.string(description = "Short spoken answer capped at 40 words. Never list long suggestions."),
+            "confidence" to Schema.double(description = "Confidence score from 0.0 to 1.0"),
+            "suggestedAction" to Schema.enumeration(
+                values = listOf("answer", "tap", "open_app", "search_chrome", "search_facebook", "send_whatsapp", "remember", "clarify"),
+                description = "Next action category"
+            ),
+            "target" to Schema.string(description = "Target button/app/query if applicable, else empty string"),
+            "sourceNote" to Schema.string(description = "Brief source or reasoning note if asked where info came from")
+        ),
+        optionalProperties = listOf("target", "sourceNote")
+    )
+
+    private val fastModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = decisionSchema
+            }
+        )
+    }
+
+    private val smartModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = decisionSchema
+            }
+        )
+    }
+
+    private val polishModel by lazy {
+        Firebase.ai.generativeModel(modelName = "gemini-3.5-flash-lite")
+    }
+
+    fun isOnline(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    fun isPhoneWarm(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            return pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        }
+        return false
+    }
+
+    /**
+     * Routes easy tasks or hot devices to gemini-3.5-flash-lite, complex reasoning to gemini-3.8-flash,
+     * falls back to BYOK if configured, and gracefully switches to spoken offline mode when offline.
+     */
+    suspend fun askAssistant(
+        userSpeech: String,
+        persona: UserPersonaProfile,
+        memories: List<VoiceMemoryItem>,
+        screenButtons: List<String>,
+        offlineOnly: Boolean = false
+    ): AiBrainDecision {
+        if (offlineOnly || !isOnline()) {
+            return AiBrainDecision(
+                reply = "You are offline. Switching to on-device mode.",
+                modelUsed = "On-Device Offline Brain",
+                confidence = 0.85,
+                suggestedAction = "answer",
+                target = "",
+                offlineFallback = true
+            )
+        }
+
+        val warm = isPhoneWarm()
+        val isComplex = userSpeech.length > 75 ||
+            userSpeech.contains("summarize", ignoreCase = true) ||
+            userSpeech.contains("explain", ignoreCase = true) ||
+            userSpeech.contains("why", ignoreCase = true) ||
+            userSpeech.contains("compare", ignoreCase = true) ||
+            userSpeech.contains("plan", ignoreCase = true)
+
+        val useSmart = isComplex && !warm
+        val selectedModelName = if (useSmart) "Gemini 3.8 Flash" else "Gemini 3.5 Flash-Lite"
+        val model = if (useSmart) smartModel else fastModel
+
+        val memoryBlock = memories.filter { it.status == "active" }.take(8).joinToString("; ") { it.fact }
+        val buttonsBlock = screenButtons.take(15).joinToString(", ")
+
+        val prompt = buildString {
+            append("You are VoicePilot, a hands-free Android voice assistant.\n")
+            append("SOUL: ${persona.soulText}\n")
+            append("USER: ${persona.userBioText}\n")
+            append("CHARACTER: ${persona.voiceCharacter}\n")
+            if (memoryBlock.isNotBlank()) append("MEMORY: $memoryBlock\n")
+            if (buttonsBlock.isNotBlank()) append("SCREEN BUTTONS: $buttonsBlock\n")
+            append("RULES: Reply once in under 20 words. Direct and clear. NEVER repeat yourself, NEVER repeat the user's words, and NEVER list example commands. Support English and Urdu.\n")
+            append("USER SAID: $userSpeech")
+        }
+
+        try {
+            val response = withTimeout(45_000L) {
+                model.generateContent(prompt)
+            }
+            val jsonText = response.text ?: throw IllegalStateException("Empty Gemini response")
+            val json = JSONObject(jsonText)
+            val rawReply = json.optString("reply", "Done.").trim()
+            val conf = json.optDouble("confidence", 0.82).coerceIn(0.0, 1.0)
+            val action = json.optString("suggestedAction", "answer")
+            val target = json.optString("target", "")
+            val sourceNote = json.optString("sourceNote", "")
+
+            val finalReply = if (warm) {
+                "Phone is warm, using lighter model. $rawReply"
+            } else {
+                rawReply
+            }
+
+            return AiBrainDecision(
+                reply = finalReply,
+                modelUsed = selectedModelName,
+                confidence = conf,
+                suggestedAction = action,
+                target = target,
+                offlineFallback = false,
+                thermalCooldown = warm,
+                sourceNote = sourceNote
+            )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Gemini AI request timed out", e)
+            return tryByokOrOfflineFallback(userSpeech, "Gemini timed out.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI Logic request failed, attempting failover", e)
+            return tryByokOrOfflineFallback(userSpeech, e.localizedMessage ?: "AI unavailable")
+        }
+    }
+
+    /**
+     * BiBi-Keyboard style AI dictation polish with instant offline grammar fallback.
+     */
+    suspend fun polishDictation(rawSpeech: String, tone: String = "clean"): Pair<String, String> {
+        if (!isOnline() || rawSpeech.isBlank()) {
+            val fixed = EnglishGrammarFixer.fix(rawSpeech).fixed
+            return fixed to "Offline Grammar Fix"
+        }
+        return try {
+            val response = withTimeout(30_000L) {
+                polishModel.generateContent(
+                    "Fix English grammar, punctuation, and clarity in a $tone tone. Return ONLY the polished text, nothing else:\n$rawSpeech"
+                )
+            }
+            val polished = response.text?.trim().orEmpty()
+            if (polished.isNotBlank()) polished to "Gemini 3.5 Flash-Lite"
+            else EnglishGrammarFixer.fix(rawSpeech).fixed to "Offline Grammar Fix"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Polish failed, using offline grammar fixer", e)
+            EnglishGrammarFixer.fix(rawSpeech).fixed to "Offline Grammar Fix"
+        }
+    }
+
+    /**
+     * Voice note / document summary + action tasks + reply draft.
+     */
+    suspend fun summarizeTranscript(transcript: String): String {
+        if (transcript.isBlank()) return "Nothing to summarize."
+        if (!isOnline()) {
+            val firstSentence = transcript.split(Regex("[.!?]")).firstOrNull()?.trim().orEmpty()
+            return "Offline summary: $firstSentence."
+        }
+        return try {
+            val response = withTimeout(45_000L) {
+                fastModel.generateContent(
+                    "Summarize this note in 1 short sentence, list 1-2 action items if any, and suggest a 1-sentence reply. Keep total under 40 words. Text:\n$transcript"
+                )
+            }
+            val json = JSONObject(response.text ?: "{}")
+            json.optString("reply").ifBlank { "Summary ready." }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Summarize failed", e)
+            "Summary failed while offline."
+        }
+    }
+
+    /**
+     * Eccles Agent "Test connection" for Firebase AI Logic or any user-supplied BYOK provider.
+     * Strictly uses hardcoded HTTPS allowlisted provider endpoints (SSRF-safe).
+     */
+    suspend fun testProviderConnection(provider: ByokProvider): ProviderTestResult = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        if (!isOnline()) {
+            return@withContext ProviderTestResult(false, "No internet connection. Offline brain ready.", 0L)
+        }
+        if (provider == ByokProvider.GEMINI_AI_LOGIC) {
+            return@withContext try {
+                val res = withTimeout(30_000L) {
+                    polishModel.generateContent("Reply with only the word OK.")
+                }
+                val ms = System.currentTimeMillis() - start
+                if (!res.text.isNullOrBlank()) {
+                    ProviderTestResult(true, "Firebase AI Logic (Gemini) connected (${ms} ms).", ms)
+                } else {
+                    ProviderTestResult(false, "Gemini returned an empty reply.", ms)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val ms = System.currentTimeMillis() - start
+                Log.e(TAG, "Firebase AI Logic test failed", e)
+                ProviderTestResult(false, e.localizedMessage ?: "Firebase AI Logic error", ms)
+            }
+        }
+
+        val apiKey = KeystoreCryptoManager.loadProviderKey(context, provider.id)
+        if (apiKey.isNullOrBlank()) {
+            return@withContext ProviderTestResult(false, "No encrypted key saved for ${provider.displayName}.", 0L)
+        }
+
+        return@withContext try {
+            val req = Request.Builder()
+                .url(provider.testEndpoint)
+                .header("Authorization", "Bearer $apiKey")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val ms = System.currentTimeMillis() - start
+                if (resp.isSuccessful) {
+                    ProviderTestResult(true, "${provider.displayName} connected (${ms} ms).", ms)
+                } else {
+                    ProviderTestResult(false, "${provider.displayName} rejected key (HTTP ${resp.code}).", ms)
+                }
+            }
+        } catch (e: Exception) {
+            val ms = System.currentTimeMillis() - start
+            ProviderTestResult(false, "Connection failed: ${e.localizedMessage ?: "network error"}", ms)
+        }
+    }
+
+    private suspend fun tryByokOrOfflineFallback(userSpeech: String, reason: String): AiBrainDecision {
+        // Check OpenAI / OpenRouter / Groq / HuggingFace user keys in order
+        val byokOrder = listOf(ByokProvider.GROQ, ByokProvider.OPENROUTER, ByokProvider.OPENAI, ByokProvider.HUGGINGFACE)
+        for (provider in byokOrder) {
+            val key = KeystoreCryptoManager.loadProviderKey(context, provider.id)
+            if (!key.isNullOrBlank()) {
+                val reply = callOpenAiCompatibleByok(provider, key, userSpeech)
+                if (!reply.isNullOrBlank()) {
+                    return AiBrainDecision(
+                        reply = reply,
+                        modelUsed = "${provider.displayName} (BYOK Failover)",
+                        confidence = 0.80,
+                        suggestedAction = "answer",
+                        target = "",
+                        offlineFallback = false
+                    )
+                }
+            }
+        }
+        return AiBrainDecision(
+            reply = "AI voice unavailable ($reason). Switching to on-device voice.",
+            modelUsed = "On-Device Offline Fallback",
+            confidence = 0.70,
+            suggestedAction = "answer",
+            target = "",
+            offlineFallback = true
+        )
+    }
+
+    private suspend fun callOpenAiCompatibleByok(
+        provider: ByokProvider,
+        apiKey: String,
+        userSpeech: String
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            val bodyJson = JSONObject().apply {
+                put("model", provider.defaultModel)
+                put("max_tokens", 90)
+                put(
+                    "messages",
+                    JSONArray().apply {
+                        put(JSONObject().put("role", "system").put("content", "Reply in under 35 words. Direct and clear."))
+                        put(JSONObject().put("role", "user").put("content", userSpeech))
+                    }
+                )
+            }
+            val request = Request.Builder()
+                .url(provider.chatEndpoint)
+                .header("Authorization", "Bearer $apiKey")
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            httpClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val raw = resp.body?.string().orEmpty()
+                val choices = JSONObject(raw).optJSONArray("choices") ?: return@withContext null
+                if (choices.length() == 0) return@withContext null
+                choices.getJSONObject(0).optJSONObject("message")?.optString("content")?.trim()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "BYOK call to ${provider.id} failed", e)
+            null
+        }
+    }
+}

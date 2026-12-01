@@ -1,0 +1,220 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidUserPersonaProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.soulText is string && data.soulText.size() <= 2000 &&
+             data.userBioText is string && data.userBioText.size() <= 2000 &&
+             data.voiceCharacter is string && data.voiceCharacter.size() <= 200 &&
+             data.safetyLevel is string && data.safetyLevel in ['LOW', 'MEDIUM', 'HIGH'] &&
+             data.talkBackEnabled is bool &&
+             data.alwaysListeningEnabled is bool &&
+             data.urduEnabled is bool &&
+             (!('trustedContactName' in data) || (data.trustedContactName is string && data.trustedContactName.size() <= 80)) &&
+             (!('trustedContactPhone' in data) || (data.trustedContactPhone is string && data.trustedContactPhone.size() <= 30)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVoiceMemoryItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.fact is string && data.fact.size() >= 1 && data.fact.size() <= 500 &&
+             data.category is string && data.category in ['personal', 'task_tip', 'family_board', 'shortcut'] &&
+             data.status is string && data.status in ['active', 'pending_review'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVoiceScript(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.triggerPhrase is string && data.triggerPhrase.size() >= 1 && data.triggerPhrase.size() <= 120 &&
+             data.steps is list && data.steps.size() >= 1 && data.steps.size() <= 25 &&
+             (data.steps.size() == 0 || (data.steps[0] is string && data.steps[0].size() <= 200)) &&
+             data.runCount is int && data.runCount >= 0 && data.runCount <= 1000000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidScheduledMessage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80 &&
+             (!('recipientPhone' in data) || (data.recipientPhone is string && data.recipientPhone.size() <= 30)) &&
+             data.messageText is string && data.messageText.size() >= 1 && data.messageText.size() <= 1000 &&
+             data.scheduledForEpochMs is int && data.scheduledForEpochMs >= 0 &&
+             data.status is string && data.status in ['scheduled', 'sent', 'cancelled'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVaultNote(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.ciphertextB64 is string && data.ciphertextB64.size() >= 1 && data.ciphertextB64.size() <= 16000 &&
+             data.ivB64 is string && data.ivB64.size() >= 1 && data.ivB64.size() <= 128 &&
+             data.expiresAtEpochMs is int && data.expiresAtEpochMs >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'soulText', 'userBioText', 'voiceCharacter',
+                         'safetyLevel', 'talkBackEnabled', 'alwaysListeningEnabled',
+                         'urduEnabled', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'soulText', 'userBioText', 'voiceCharacter',
+                         'safetyLevel', 'talkBackEnabled', 'alwaysListeningEnabled',
+                         'urduEnabled', 'trustedContactName', 'trustedContactPhone',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserPersonaProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserPersonaProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'soulText', 'userBioText', 'voiceCharacter', 'safetyLevel',
+                         'talkBackEnabled', 'alwaysListeningEnabled', 'urduEnabled',
+                         'trustedContactName', 'trustedContactPhone', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(memoryId) &&
+                         incoming().keys().hasAll(['userId', 'fact', 'category', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'fact', 'category', 'status', 'createdAt', 'updatedAt']) &&
+                         isValidVoiceMemoryItem(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(memoryId) &&
+                         isValidVoiceMemoryItem(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['fact', 'category', 'status', 'updatedAt'])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      match /scripts/{scriptId} {
+        allow get: if isOwner(userId) && isValidId(scriptId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(scriptId) &&
+                         incoming().keys().hasAll(['userId', 'name', 'triggerPhrase', 'steps', 'runCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'name', 'triggerPhrase', 'steps', 'runCount', 'createdAt', 'updatedAt']) &&
+                         isValidVoiceScript(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(scriptId) &&
+                         isValidVoiceScript(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['runCount', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'triggerPhrase', 'steps', 'updatedAt'])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(scriptId);
+      }
+
+      match /scheduled_messages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(messageId) &&
+                         incoming().keys().hasAll(['userId', 'recipientName', 'messageText', 'scheduledForEpochMs', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'recipientName', 'recipientPhone', 'messageText', 'scheduledForEpochMs', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().status == 'scheduled' &&
+                         isValidScheduledMessage(incoming(), userId);
+
+        // Terminal state lock: once status is 'sent' or 'cancelled', no further updates allowed
+        allow update: if isOwner(userId) &&
+                         isValidId(messageId) &&
+                         isValidScheduledMessage(incoming(), userId) &&
+                         existing().status == 'scheduled' &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['messageText', 'scheduledForEpochMs', 'updatedAt'])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+
+      match /vault_notes/{noteId} {
+        allow get: if isOwner(userId) && isValidId(noteId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'ciphertextB64', 'ivB64', 'expiresAtEpochMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'ciphertextB64', 'ivB64', 'expiresAtEpochMs', 'createdAt', 'updatedAt']) &&
+                         isValidVaultNote(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         isValidVaultNote(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'expiresAtEpochMs', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(noteId);
+      }
+    }
+  }
+}

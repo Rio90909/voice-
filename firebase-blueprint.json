@@ -1,0 +1,240 @@
+{
+  "entities": {
+    "UserPersonaProfile": {
+      "title": "UserPersonaProfile",
+      "description": "User-owned FRIDAY-OS persona files (SOUL, USER), safety settings, and voice character preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "soulText": {
+          "type": "string",
+          "description": "Plain-text SOUL persona instructions owned by the user."
+        },
+        "userBioText": {
+          "type": "string",
+          "description": "Plain-text USER profile context owned by the user."
+        },
+        "voiceCharacter": {
+          "type": "string",
+          "description": "User-described voice character, e.g. calm teacher who speaks slowly."
+        },
+        "safetyLevel": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH"],
+          "description": "Active safety runner strictness level."
+        },
+        "talkBackEnabled": {
+          "type": "boolean",
+          "description": "Whether VoicePilot speaks responses aloud or stays quiet."
+        },
+        "alwaysListeningEnabled": {
+          "type": "boolean",
+          "description": "Whether 24/7 continuous listening mode is toggled on."
+        },
+        "urduEnabled": {
+          "type": "boolean",
+          "description": "Whether Urdu voice commands are enabled alongside English."
+        },
+        "trustedContactName": {
+          "type": "string",
+          "description": "Optional trusted person name for post-session SMS report."
+        },
+        "trustedContactPhone": {
+          "type": "string",
+          "description": "Optional trusted person phone number."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "soulText", "userBioText", "voiceCharacter", "safetyLevel", "talkBackEnabled", "alwaysListeningEnabled", "urduEnabled", "createdAt", "updatedAt"]
+    },
+    "VoiceMemoryItem": {
+      "title": "VoiceMemoryItem",
+      "description": "User-controlled memory fact, learned task tip, or family room board item.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "fact": {
+          "type": "string",
+          "description": "Short remembered fact, learned tip, or family room task."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["personal", "task_tip", "family_board", "shortcut"],
+          "description": "Memory category."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "pending_review"],
+          "description": "Axon memory review queue status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "fact", "category", "status", "createdAt", "updatedAt"]
+    },
+    "VoiceScript": {
+      "title": "VoiceScript",
+      "description": "Do-it-once recorded accessibility/voice script for offline zero-AI replay.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Short human-readable script name."
+        },
+        "triggerPhrase": {
+          "type": "string",
+          "description": "Spoken phrase to replay the script."
+        },
+        "steps": {
+          "type": "array",
+          "description": "Ordered list of recorded action strings (max 25)."
+        },
+        "runCount": {
+          "type": "integer",
+          "description": "Number of times this script has been replayed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "name", "triggerPhrase", "steps", "runCount", "createdAt", "updatedAt"]
+    },
+    "ScheduledMessage": {
+      "title": "ScheduledMessage",
+      "description": "Scheduled WhatsApp message awaiting unlocked-phone read-back confirmation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "recipientName": {
+          "type": "string",
+          "description": "Recipient name."
+        },
+        "recipientPhone": {
+          "type": "string",
+          "description": "Recipient phone number (optional if picked in WhatsApp)."
+        },
+        "messageText": {
+          "type": "string",
+          "description": "Grammar-polished message content."
+        },
+        "scheduledForEpochMs": {
+          "type": "integer",
+          "description": "Target epoch milliseconds."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["scheduled", "sent", "cancelled"],
+          "description": "Lifecycle status; sent and cancelled are terminal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "recipientName", "messageText", "scheduledForEpochMs", "status", "createdAt", "updatedAt"]
+    },
+    "VaultNote": {
+      "title": "VaultNote",
+      "description": "On-device AES-256-GCM encrypted voice vault entry with auto-delete expiry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short non-sensitive title label."
+        },
+        "ciphertextB64": {
+          "type": "string",
+          "description": "Base64 AES-GCM encrypted note payload."
+        },
+        "ivB64": {
+          "type": "string",
+          "description": "Base64 AES-GCM initialization vector."
+        },
+        "expiresAtEpochMs": {
+          "type": "integer",
+          "description": "Auto-delete expiry timestamp in epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "ciphertextB64", "ivB64", "expiresAtEpochMs", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPersonaProfile" },
+      "description": "Owner persona files, safety level, and voice preferences."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/VoiceMemoryItem" },
+      "description": "Owner-controlled memories, learned task tips, and family room tasks."
+    },
+    "/users/{userId}/scripts/{scriptId}": {
+      "schema": { "$ref": "#/entities/VoiceScript" },
+      "description": "Recorded do-it-once voice automation scripts."
+    },
+    "/users/{userId}/scheduled_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ScheduledMessage" },
+      "description": "Scheduled WhatsApp messages."
+    },
+    "/users/{userId}/vault_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/VaultNote" },
+      "description": "Keystore-encrypted voice vault notes with auto-expiry."
+    }
+  }
+}

@@ -1,132 +1,885 @@
 package com.example.ime
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.accessibility.VoicePilotAccessibilityService
+import com.example.data.VoicePilotPreferences
 import com.example.voice.EnglishGrammarFixer
+import com.example.voice.GrammarFixResult
+import com.example.voice.OfflineKeyboardDictionary
+import com.example.voice.SentenceMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+private enum class KeyboardPanelMode { QWERTY, SYMBOLS_1, SYMBOLS_2, VOICE_STUDIO, EMOJI, CLIPBOARD }
+private enum class ShiftState { OFF, ONCE, CAPS_LOCK }
 
 /**
- * Custom Android InputMethodService providing an English-only voice keyboard
- * with automatic grammar and punctuation repair.
+ * VoicePilot Pro All-in-One English Keyboard (InputMethodService):
+ * - Strictly English (en-US) voice typing with 100% offline grammar repair & Sentence Modes
+ * - Full modern QWERTY text keyboard + Number Row + Shift/CapsLock + Symbols (?123 / =\<)
+ * - Spacebar cursor trackpad (drag finger on spacebar to move cursor)
+ * - Swipe-left or long-press Backspace to delete whole words
+ * - Built-in Voice Access toolbar triggers (Show Grid, Show Numbers) from inside any app
+ * - Offline 8-word suggestion strip, Emoji Picker, Clipboard History, Incognito Mode, 3 Premium Themes
  */
 class VoiceInputMethodService : InputMethodService() {
+
+    private val imeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var grammarFixEnabled = true
+    private var incognitoMode = false
+    private var hapticsEnabled = true
+    private var isPasswordField = false
+    private var shiftState = ShiftState.ONCE
+    private var lastShiftTapMs = 0L
+
+    private var panelMode = KeyboardPanelMode.QWERTY
+    private var themeStyle = KeyboardThemeStyle.COBALT_GLASS
+    private var sentenceMode = SentenceMode.NATURAL
 
     private var lastCommittedFixed: String? = null
     private var lastCommittedRaw: String? = null
+    private var liveVoicePreview: String = ""
 
+    private var rootView: LinearLayout? = null
+    private var toolbarContainer: LinearLayout? = null
     private var statusText: TextView? = null
-    private var micButton: ImageButton? = null
-    private var micLabel: TextView? = null
-    private var grammarButton: Button? = null
-    private var undoButton: Button? = null
+    private var suggestionsContainer: LinearLayout? = null
+    private var panelContainer: FrameLayout? = null
+    private var voiceMicButton: ImageButton? = null
+    private var voicePreviewView: TextView? = null
+
+    private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var backspaceRepeatRunnable: Runnable? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        registerClipboardObserver()
+    }
 
     override fun onCreateInputView(): View {
-        val view = layoutInflater.inflate(R.layout.view_voice_keyboard, null)
-
+        val view = layoutInflater.inflate(R.layout.view_voice_keyboard, null) as LinearLayout
+        rootView = view
+        toolbarContainer = view.findViewById(R.id.kb_toolbar_container)
         statusText = view.findViewById(R.id.kb_status_text)
-        micButton = view.findViewById(R.id.kb_btn_mic)
-        micLabel = view.findViewById(R.id.kb_mic_label)
-        grammarButton = view.findViewById(R.id.kb_btn_grammar)
-        undoButton = view.findViewById(R.id.kb_btn_undo)
+        suggestionsContainer = view.findViewById(R.id.kb_suggestions_container)
+        panelContainer = view.findViewById(R.id.kb_panel_container)
 
-        micButton?.setOnClickListener {
-            if (isListening) {
-                stopVoiceInput()
-            } else {
-                startVoiceInput()
-            }
-        }
-
-        grammarButton?.setOnClickListener {
-            grammarFixEnabled = !grammarFixEnabled
-            updateGrammarButtonUi()
-        }
-
-        undoButton?.setOnClickListener {
-            revertLastGrammarFix()
-        }
-
-        view.findViewById<Button>(R.id.kb_key_period)?.setOnClickListener { commitRaw(". ") }
-        view.findViewById<Button>(R.id.kb_key_comma)?.setOnClickListener { commitRaw(", ") }
-        view.findViewById<Button>(R.id.kb_key_question)?.setOnClickListener { commitRaw("? ") }
-        view.findViewById<Button>(R.id.kb_key_exclaim)?.setOnClickListener { commitRaw("! ") }
-        view.findViewById<Button>(R.id.kb_btn_space)?.setOnClickListener { commitRaw(" ") }
-
-        view.findViewById<Button>(R.id.kb_btn_backspace)?.setOnClickListener {
-            currentInputConnection?.deleteSurroundingText(1, 0)
-        }
-        view.findViewById<Button>(R.id.kb_btn_backspace)?.setOnLongClickListener {
-            // Delete previous word on long press
-            val before = currentInputConnection?.getTextBeforeCursor(40, 0)?.toString().orEmpty()
-            val trimmed = before.trimEnd()
-            val lastSpace = trimmed.lastIndexOf(' ')
-            val countToDelete = if (lastSpace >= 0) before.length - lastSpace else before.length
-            if (countToDelete > 0) {
-                currentInputConnection?.deleteSurroundingText(countToDelete, 0)
-            }
-            true
-        }
-
-        view.findViewById<Button>(R.id.kb_btn_enter)?.setOnClickListener {
-            handleEnterAction()
-        }
-
-        view.findViewById<Button>(R.id.kb_btn_next_ime)?.setOnClickListener {
-            switchKeyboard()
-        }
-
-        updateGrammarButtonUi()
-        updateMicVisuals(false)
+        syncPreferencesAndRender()
         return view
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        val variation = (info?.inputType ?: 0) and InputType.TYPE_MASK_VARIATION
+        isPasswordField = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+
+        if (isPasswordField) {
+            stopVoiceInput()
+            if (panelMode == KeyboardPanelMode.VOICE_STUDIO) panelMode = KeyboardPanelMode.QWERTY
+            statusText?.text = "Password field — voice locked"
+            suggestionsContainer?.removeAllViews()
+        } else {
+            updateAutoCapitalizeState()
+        }
+        syncPreferencesAndRender()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         stopVoiceInput()
+        stopBackspaceRepeat()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         stopVoiceInput()
+        stopBackspaceRepeat()
+        unregisterClipboardObserver()
+        imeScope.cancel()
     }
 
-    private fun startVoiceInput() {
+    private fun syncPreferencesAndRender() {
+        imeScope.launch {
+            val prefs = VoicePilotPreferences(applicationContext).getSnapshot()
+            grammarFixEnabled = prefs.grammarFixEnabled
+            incognitoMode = prefs.incognitoKeyboard
+            themeStyle = KeyboardThemeStyle.fromId(prefs.keyboardTheme)
+            sentenceMode = SentenceMode.fromId(prefs.keyboardSentenceMode)
+            hapticsEnabled = prefs.keyboardHapticsEnabled
+            renderAll()
+        }
+    }
+
+    private fun renderAll() {
+        val root = rootView ?: return
+        root.setBackgroundColor(themeStyle.bgColor)
+        statusText?.setTextColor(themeStyle.mutedTextColor)
+        if (!isPasswordField && !isListening) {
+            statusText?.text = "EN • ${sentenceMode.shortLabel}"
+        }
+        renderToolbar()
+        renderActivePanel()
+        refreshSuggestions()
+    }
+
+    private fun renderToolbar() {
+        val bar = toolbarContainer ?: return
+        val density = resources.displayMetrics.density
+        bar.removeAllViews()
+
+        // 1. Hero English Voice Toggle
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = if (isListening) "● Stop Mic" else "🎤 Voice EN",
+                active = isListening || panelMode == KeyboardPanelMode.VOICE_STUDIO,
+                activeColor = if (isListening) themeStyle.listeningBgColor else themeStyle.accentBgColor
+            ) {
+                triggerHaptic()
+                if (isPasswordField) {
+                    statusText?.text = "Voice disabled on password fields"
+                } else if (panelMode == KeyboardPanelMode.VOICE_STUDIO && isListening) {
+                    stopVoiceInput()
+                } else {
+                    panelMode = KeyboardPanelMode.VOICE_STUDIO
+                    renderAll()
+                    startEnglishVoiceInput()
+                }
+            }
+        )
+
+        // 2. Offline Sentence Mode Switcher (Natural / Pro / Friendly / Short / Polite)
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "✨ ${sentenceMode.shortLabel}",
+                active = sentenceMode != SentenceMode.NATURAL,
+                activeColor = themeStyle.mintAccentColor,
+                textColorOverride = if (sentenceMode != SentenceMode.NATURAL) Color.parseColor("#042016") else themeStyle.mintAccentColor
+            ) {
+                triggerHaptic()
+                sentenceMode = sentenceMode.next()
+                statusText?.text = "Offline mode: ${sentenceMode.displayName}"
+                imeScope.launch { VoicePilotPreferences(applicationContext).setKeyboardSentenceMode(sentenceMode.id) }
+                renderToolbar()
+            }
+        )
+
+        // 3. Offline Grammar AutoFix toggle
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = if (grammarFixEnabled) "Fix ON" else "Fix OFF",
+                textColorOverride = if (grammarFixEnabled) themeStyle.mintAccentColor else themeStyle.mutedTextColor
+            ) {
+                triggerHaptic()
+                grammarFixEnabled = !grammarFixEnabled
+                statusText?.text = if (grammarFixEnabled) "Offline Grammar Fix ON" else "Grammar Fix OFF"
+                imeScope.launch { VoicePilotPreferences(applicationContext).setGrammarFixEnabled(grammarFixEnabled) }
+                renderToolbar()
+            }
+        )
+
+        // 4. Undo last AutoFix (visible when available)
+        if (lastCommittedFixed != null) {
+            bar.addView(
+                KeyboardUiFactory.createToolbarPill(
+                    context = this,
+                    theme = themeStyle,
+                    density = density,
+                    label = "↩ Undo",
+                    textColorOverride = themeStyle.accentTextColor
+                ) {
+                    triggerHaptic()
+                    revertLastGrammarFix()
+                }
+            )
+        }
+
+        // 5. Voice Access Grid right from keyboard!
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "⊞ Grid"
+            ) {
+                triggerHaptic()
+                val a11y = VoicePilotAccessibilityService.getInstance()
+                if (a11y != null) {
+                    a11y.showGridOverlay()
+                    statusText?.text = "Voice Access Grid ON"
+                } else {
+                    statusText?.text = "Enable Accessibility for Grid"
+                }
+            }
+        )
+
+        // 6. Voice Access Numbers right from keyboard!
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "# Nums"
+            ) {
+                triggerHaptic()
+                val a11y = VoicePilotAccessibilityService.getInstance()
+                if (a11y != null) {
+                    val count = a11y.showNumbersOverlay()
+                    statusText?.text = if (count > 0) "Showing $count numbers" else "No buttons on screen"
+                } else {
+                    statusText?.text = "Enable Accessibility for #"
+                }
+            }
+        )
+
+        // 7. Clipboard History drawer
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "📋 Clip",
+                active = panelMode == KeyboardPanelMode.CLIPBOARD
+            ) {
+                triggerHaptic()
+                captureCurrentSystemClip()
+                panelMode = if (panelMode == KeyboardPanelMode.CLIPBOARD) KeyboardPanelMode.QWERTY else KeyboardPanelMode.CLIPBOARD
+                renderAll()
+            }
+        )
+
+        // 8. Emoji Picker drawer
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "😊",
+                active = panelMode == KeyboardPanelMode.EMOJI
+            ) {
+                triggerHaptic()
+                panelMode = if (panelMode == KeyboardPanelMode.EMOJI) KeyboardPanelMode.QWERTY else KeyboardPanelMode.EMOJI
+                renderAll()
+            }
+        )
+
+        // 9. Incognito Mode
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = if (incognitoMode) "🕵 ON" else "🕵 Priv",
+                textColorOverride = if (incognitoMode) Color.parseColor("#FBBF24") else themeStyle.mutedTextColor
+            ) {
+                triggerHaptic()
+                incognitoMode = !incognitoMode
+                statusText?.text = if (incognitoMode) "Incognito ON (no learning)" else "Incognito OFF"
+                imeScope.launch { VoicePilotPreferences(applicationContext).setIncognitoKeyboard(incognitoMode) }
+                renderToolbar()
+            }
+        )
+
+        // 10. Theme Cycle (Cobalt Glass / AMOLED / Daylight)
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = "🎨 ${themeStyle.displayName.substringBefore(' ')}"
+            ) {
+                triggerHaptic()
+                themeStyle = themeStyle.next()
+                statusText?.text = "Theme: ${themeStyle.displayName}"
+                imeScope.launch { VoicePilotPreferences(applicationContext).setKeyboardTheme(themeStyle.id) }
+                renderAll()
+            }
+        )
+    }
+
+    private fun renderActivePanel() {
+        val container = panelContainer ?: return
+        val density = resources.displayMetrics.density
+        container.removeAllViews()
+        voiceMicButton = null
+        voicePreviewView = null
+
+        val child: View = when (panelMode) {
+            KeyboardPanelMode.QWERTY -> buildQwertyPanel(density)
+            KeyboardPanelMode.SYMBOLS_1 -> buildSymbolsPanel(density, pageTwo = false)
+            KeyboardPanelMode.SYMBOLS_2 -> buildSymbolsPanel(density, pageTwo = true)
+            KeyboardPanelMode.VOICE_STUDIO -> buildVoiceStudioPanel(density)
+            KeyboardPanelMode.EMOJI -> KeyboardUiFactory.buildEmojiDrawer(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                onPickEmoji = { emoji -> triggerHaptic(); commitRaw(emoji) },
+                onBackToText = { panelMode = KeyboardPanelMode.QWERTY; renderAll() }
+            )
+            KeyboardPanelMode.CLIPBOARD -> KeyboardUiFactory.buildClipboardDrawer(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                items = KeyboardClipboardStore.items(),
+                onPasteItem = { clip ->
+                    triggerHaptic()
+                    commitRaw(clip)
+                    statusText?.text = "Pasted"
+                    panelMode = KeyboardPanelMode.QWERTY
+                    renderAll()
+                },
+                onClearHistory = {
+                    KeyboardClipboardStore.clear()
+                    renderActivePanel()
+                },
+                onBackToText = { panelMode = KeyboardPanelMode.QWERTY; renderAll() }
+            )
+        }
+        container.addView(child)
+    }
+
+    private fun buildQwertyPanel(density: Float): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Row 0: Crisp Number Row (1..0)
+        root.addView(buildCharRow(KeyboardLayouts.numberRow, density, heightDp = 36f, textSizeSp = 15f, uppercase = false))
+
+        val isUpper = shiftState != ShiftState.OFF
+        // Row 1: Q..P
+        root.addView(buildCharRow(KeyboardLayouts.qwertyRow1, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper))
+
+        // Row 2: A..L (centered with subtle side inset)
+        val row2 = buildCharRow(KeyboardLayouts.qwertyRow2, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper)
+        val row2Pad = KeyboardUiFactory.dp(density, 14f)
+        row2.setPadding(row2Pad, 0, row2Pad, 0)
+        root.addView(row2)
+
+        // Row 3: Shift + Z..M + Backspace
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = KeyboardUiFactory.dp(density, 5f) }
+        }
+        val shiftLabel = when (shiftState) {
+            ShiftState.OFF -> "⇧"
+            ShiftState.ONCE -> "⬆"
+            ShiftState.CAPS_LOCK -> "⇪"
+        }
+        row3.addView(
+            KeyboardUiFactory.createKeyButton(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = shiftLabel,
+                weight = 1.45f,
+                heightDp = 44f,
+                isSpecial = shiftState == ShiftState.OFF,
+                isAccent = shiftState != ShiftState.OFF,
+                textSizeSp = 17f
+            ) {
+                triggerHaptic()
+                val now = System.currentTimeMillis()
+                shiftState = when {
+                    shiftState == ShiftState.ONCE && (now - lastShiftTapMs) < 350L -> ShiftState.CAPS_LOCK
+                    shiftState == ShiftState.OFF -> ShiftState.ONCE
+                    else -> ShiftState.OFF
+                }
+                lastShiftTapMs = now
+                renderActivePanel()
+            }
+        )
+        for (ch in KeyboardLayouts.qwertyRow3) {
+            val out = if (isUpper) ch.uppercase() else ch
+            row3.addView(
+                KeyboardUiFactory.createKeyButton(this, themeStyle, density, out, weight = 1f, heightDp = 44f) {
+                    typeCharacter(out)
+                }
+            )
+        }
+        row3.addView(createSmartBackspaceKey(density, weight = 1.45f))
+        root.addView(row3)
+
+        // Row 4: ?123 | , | 🎤 | Spacebar Cursor Trackpad | . | Enter/Send
+        root.addView(buildBottomControlRow(density, leftModeLabel = "?123") {
+            panelMode = KeyboardPanelMode.SYMBOLS_1
+            renderAll()
+        })
+        return root
+    }
+
+    private fun buildSymbolsPanel(density: Float, pageTwo: Boolean): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val rows = if (pageTwo) KeyboardLayouts.symbolsPage2 else KeyboardLayouts.symbolsPage1
+        root.addView(buildCharRow(rows[0], density, heightDp = 42f, textSizeSp = 16.5f, uppercase = false))
+        root.addView(buildCharRow(rows[1], density, heightDp = 44f, textSizeSp = 17f, uppercase = false))
+
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = KeyboardUiFactory.dp(density, 5f) }
+        }
+        row3.addView(
+            KeyboardUiFactory.createKeyButton(
+                this, themeStyle, density,
+                label = if (pageTwo) "123" else "=\\<",
+                weight = 1.4f, heightDp = 44f, isSpecial = true, textSizeSp = 13f
+            ) {
+                triggerHaptic()
+                panelMode = if (pageTwo) KeyboardPanelMode.SYMBOLS_1 else KeyboardPanelMode.SYMBOLS_2
+                renderActivePanel()
+            }
+        )
+        for (sym in rows[2]) {
+            row3.addView(
+                KeyboardUiFactory.createKeyButton(this, themeStyle, density, sym, weight = 1f, heightDp = 44f) {
+                    triggerHaptic()
+                    commitRaw(sym)
+                }
+            )
+        }
+        row3.addView(createSmartBackspaceKey(density, weight = 1.4f))
+        root.addView(row3)
+
+        root.addView(buildBottomControlRow(density, leftModeLabel = "ABC") {
+            panelMode = KeyboardPanelMode.QWERTY
+            renderAll()
+        })
+        return root
+    }
+
+    private fun buildVoiceStudioPanel(density: Float): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(KeyboardUiFactory.dp(density, 8f), KeyboardUiFactory.dp(density, 4f), KeyboardUiFactory.dp(density, 8f), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // Live preview line
+        val preview = TextView(this).apply {
+            text = liveVoicePreview.ifBlank {
+                if (isListening) "Listening in English… speak naturally" else "Tap the mic and speak in English (${sentenceMode.displayName} • Offline Grammar ON)"
+            }
+            setTextColor(if (isListening) themeStyle.accentTextColor else themeStyle.mutedTextColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            setPadding(KeyboardUiFactory.dp(density, 8f), KeyboardUiFactory.dp(density, 4f), KeyboardUiFactory.dp(density, 8f), KeyboardUiFactory.dp(density, 10f))
+        }
+        voicePreviewView = preview
+        root.addView(preview)
+
+        // Hero Mic row
+        val centerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = KeyboardUiFactory.dp(density, 10f) }
+        }
+
+        centerRow.addView(
+            KeyboardUiFactory.createKeyButton(this, themeStyle, density, "⌫ Word", weight = 1f, heightDp = 48f, isSpecial = true, textSizeSp = 13f) {
+                triggerHaptic(); deleteLastWord()
+            }
+        )
+
+        val micBtn = ImageButton(this).apply {
+            setImageResource(R.drawable.ic_mic_white)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            val p = KeyboardUiFactory.dp(density, 18f)
+            setPadding(p, p, p, p)
+            background = themeStyle.roundedDrawable(
+                fillColor = if (isListening) themeStyle.listeningBgColor else themeStyle.accentBgColor,
+                radiusDp = 42f,
+                density = density
+            )
+            contentDescription = getString(R.string.tap_to_speak)
+            layoutParams = LinearLayout.LayoutParams(
+                KeyboardUiFactory.dp(density, 78f),
+                KeyboardUiFactory.dp(density, 78f)
+            ).apply {
+                marginStart = KeyboardUiFactory.dp(density, 12f)
+                marginEnd = KeyboardUiFactory.dp(density, 12f)
+            }
+            setOnClickListener {
+                triggerHaptic()
+                if (isListening) stopVoiceInput() else startEnglishVoiceInput()
+            }
+        }
+        voiceMicButton = micBtn
+        centerRow.addView(micBtn)
+
+        centerRow.addView(
+            KeyboardUiFactory.createKeyButton(this, themeStyle, density, "Clear", weight = 1f, heightDp = 48f, isSpecial = true, textSizeSp = 13f) {
+                triggerHaptic()
+                currentInputConnection?.deleteSurroundingText(200, 0)
+                statusText?.text = "Cleared"
+                refreshSuggestions()
+            }
+        )
+        root.addView(centerRow)
+
+        // Voice quick edits row
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = KeyboardUiFactory.dp(density, 6f) }
+        }
+        quickRow.addView(KeyboardUiFactory.createKeyButton(this, themeStyle, density, "⌨ Text", weight = 1.2f, heightDp = 44f, isSpecial = true, textSizeSp = 13f) {
+            triggerHaptic(); stopVoiceInput(); panelMode = KeyboardPanelMode.QWERTY; renderAll()
+        })
+        quickRow.addView(KeyboardUiFactory.createKeyButton(this, themeStyle, density, "New Line", weight = 1.1f, heightDp = 44f, isSpecial = true, textSizeSp = 12f) {
+            triggerHaptic(); commitRaw("\n")
+        })
+        quickRow.addView(KeyboardUiFactory.createKeyButton(this, themeStyle, density, "Del Sent", weight = 1.1f, heightDp = 44f, isSpecial = true, textSizeSp = 12f) {
+            triggerHaptic(); deleteLastSentence()
+        })
+        quickRow.addView(KeyboardUiFactory.createKeyButton(this, themeStyle, density, resolveEnterLabel(), weight = 1.2f, heightDp = 44f, isAccent = true, textSizeSp = 13f) {
+            triggerHaptic(); handleEnterAction()
+        })
+        root.addView(quickRow)
+        return root
+    }
+
+    private fun buildCharRow(
+        chars: List<String>,
+        density: Float,
+        heightDp: Float,
+        textSizeSp: Float,
+        uppercase: Boolean
+    ): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = KeyboardUiFactory.dp(density, 5f) }
+        for (raw in chars) {
+            val ch = if (uppercase) raw.uppercase() else raw
+            addView(
+                KeyboardUiFactory.createKeyButton(
+                    context = this@VoiceInputMethodService,
+                    theme = themeStyle,
+                    density = density,
+                    label = ch,
+                    weight = 1f,
+                    heightDp = heightDp,
+                    textSizeSp = textSizeSp
+                ) { typeCharacter(ch) }
+            )
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildBottomControlRow(
+        density: Float,
+        leftModeLabel: String,
+        onLeftModeClick: () -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // ?123 / ABC
+        row.addView(
+            KeyboardUiFactory.createKeyButton(this, themeStyle, density, leftModeLabel, weight = 1.25f, heightDp = 46f, isSpecial = true, textSizeSp = 13f) {
+                triggerHaptic(); onLeftModeClick()
+            }
+        )
+
+        // Comma / Next Keyboard on long press
+        val commaBtn = KeyboardUiFactory.createKeyButton(this, themeStyle, density, ",", weight = 0.85f, heightDp = 46f, isSpecial = true, textSizeSp = 18f) {
+            triggerHaptic(); commitRaw(", ")
+        }
+        commaBtn.setOnLongClickListener { triggerHaptic(); switchKeyboard(); true }
+        row.addView(commaBtn)
+
+        // Quick English Mic key
+        row.addView(
+            KeyboardUiFactory.createKeyButton(
+                this, themeStyle, density, "🎤", weight = 0.95f, heightDp = 46f,
+                isSpecial = !isListening, isAccent = isListening, textSizeSp = 16f
+            ) {
+                triggerHaptic()
+                if (!isPasswordField) {
+                    panelMode = KeyboardPanelMode.VOICE_STUDIO
+                    renderAll()
+                    startEnglishVoiceInput()
+                } else {
+                    statusText?.text = "Voice locked on password fields"
+                }
+            }
+        )
+
+        // Spacebar with Cursor Trackpad (drag left/right to move cursor!)
+        val spaceBtn = KeyboardUiFactory.createKeyButton(
+            this, themeStyle, density, "English  ◀ • ▶", weight = 3.2f, heightDp = 46f, textSizeSp = 12.5f
+        ) {}
+        spaceBtn.setTextColor(themeStyle.mutedTextColor)
+        var lastX = 0f
+        var draggedCursor = false
+        val stepPx = KeyboardUiFactory.dp(density, 18f).coerceAtLeast(16)
+        spaceBtn.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = event.x
+                    draggedCursor = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - lastX
+                    if (abs(dx) >= stepPx) {
+                        val steps = (dx / stepPx).toInt()
+                        if (steps != 0) {
+                            moveCursor(steps)
+                            lastX = event.x
+                            draggedCursor = true
+                            triggerHaptic()
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!draggedCursor) {
+                        triggerHaptic()
+                        handleSpacePressed()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        row.addView(spaceBtn)
+
+        // Period
+        row.addView(
+            KeyboardUiFactory.createKeyButton(this, themeStyle, density, ".", weight = 0.85f, heightDp = 46f, isSpecial = true, textSizeSp = 18f) {
+                triggerHaptic()
+                commitRaw(". ")
+                shiftState = ShiftState.ONCE
+                renderActivePanel()
+            }
+        )
+
+        // Enter / Send / Search
+        row.addView(
+            KeyboardUiFactory.createKeyButton(this, themeStyle, density, resolveEnterLabel(), weight = 1.45f, heightDp = 46f, isAccent = true, textSizeSp = 13f) {
+                triggerHaptic(); handleEnterAction()
+            }
+        )
+        return row
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createSmartBackspaceKey(density: Float, weight: Float): Button {
+        val btn = KeyboardUiFactory.createKeyButton(
+            this, themeStyle, density, "⌫", weight = weight, heightDp = 44f, isSpecial = true, textSizeSp = 17f
+        ) {}
+        btn.setTextColor(Color.parseColor("#FCA5A5"))
+        var downX = 0f
+        var swipedWordDelete = false
+        val swipeThreshold = KeyboardUiFactory.dp(density, 38f)
+
+        btn.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    swipedWordDelete = false
+                    triggerHaptic()
+                    currentInputConnection?.deleteSurroundingText(1, 0)
+                    refreshSuggestions()
+                    startBackspaceRepeat()
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!swipedWordDelete && (downX - event.x) > swipeThreshold) {
+                        swipedWordDelete = true
+                        stopBackspaceRepeat()
+                        triggerHaptic()
+                        deleteLastWord()
+                        statusText?.text = "Deleted word"
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    stopBackspaceRepeat()
+                    updateAutoCapitalizeState()
+                    true
+                }
+                else -> false
+            }
+        }
+        return btn
+    }
+
+    private fun startBackspaceRepeat() {
+        stopBackspaceRepeat()
+        val r = object : Runnable {
+            override fun run() {
+                currentInputConnection?.deleteSurroundingText(1, 0)
+                refreshSuggestions()
+                mainHandler.postDelayed(this, 65L)
+            }
+        }
+        backspaceRepeatRunnable = r
+        mainHandler.postDelayed(r, 420L)
+    }
+
+    private fun stopBackspaceRepeat() {
+        backspaceRepeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        backspaceRepeatRunnable = null
+    }
+
+    private fun moveCursor(delta: Int) {
+        val ic = currentInputConnection ?: return
+        val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+        repeat(abs(delta).coerceAtMost(8)) {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        }
+    }
+
+    private fun typeCharacter(ch: String) {
+        triggerHaptic()
+        currentInputConnection?.commitText(ch, 1)
+        if (shiftState == ShiftState.ONCE) {
+            shiftState = ShiftState.OFF
+            renderActivePanel()
+        }
+        refreshSuggestions()
+    }
+
+    private fun handleSpacePressed() {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
+        // Smart offline autocorrect on completed word when grammarFixEnabled & not password
+        if (grammarFixEnabled && !isPasswordField && before.isNotEmpty() && !before.last().isWhitespace()) {
+            val lastToken = before.substringAfterLast(' ').substringAfterLast('\n')
+            if (lastToken.isNotBlank() && lastToken.all { it.isLetter() || it == '\'' }) {
+                val fixedWord = EnglishGrammarFixer.fix(lastToken, addEndingPunctuation = false, sentenceMode = SentenceMode.NATURAL).fixed
+                val preservedCase = if (lastToken.first().isLowerCase() && fixedWord != "I" && !fixedWord.startsWith("I'")) {
+                    fixedWord.replaceFirstChar { it.lowercase() }
+                } else fixedWord
+                if (preservedCase != lastToken) {
+                    ic.deleteSurroundingText(lastToken.length, 0)
+                    ic.commitText("$preservedCase ", 1)
+                    OfflineKeyboardDictionary.learnWord(preservedCase, incognitoMode)
+                    refreshSuggestions()
+                    return
+                } else {
+                    OfflineKeyboardDictionary.learnWord(lastToken, incognitoMode)
+                }
+            }
+        }
+        ic.commitText(" ", 1)
+        updateAutoCapitalizeState()
+        refreshSuggestions()
+    }
+
+    private fun updateAutoCapitalizeState() {
+        if (shiftState == ShiftState.CAPS_LOCK || isPasswordField) return
+        val before = currentInputConnection?.getTextBeforeCursor(3, 0)?.toString().orEmpty()
+        val shouldCap = before.isEmpty() || before.endsWith(". ") || before.endsWith("? ") ||
+            before.endsWith("! ") || before.endsWith("\n")
+        val next = if (shouldCap) ShiftState.ONCE else ShiftState.OFF
+        if (next != shiftState && panelMode == KeyboardPanelMode.QWERTY) {
+            shiftState = next
+            renderActivePanel()
+        }
+    }
+
+    /**
+     * Strictly English (en-US) voice typing with instant 100% offline grammar + Sentence Mode rules.
+     */
+    private fun startEnglishVoiceInput() {
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
             statusText?.text = getString(R.string.kb_need_mic)
-            val openApp = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(openApp)
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
-
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            statusText?.text = "Speech recognition unavailable on this device"
+            statusText?.text = "Speech recognition unavailable"
             return
         }
-
         stopVoiceInput()
 
         val sr = SpeechRecognizer.createSpeechRecognizer(this)
@@ -134,62 +887,45 @@ class VoiceInputMethodService : InputMethodService() {
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 isListening = true
-                updateMicVisuals(true)
-                statusText?.text = getString(R.string.kb_listening)
+                liveVoicePreview = "Listening in English…"
+                statusText?.text = "Listening (EN)…"
+                updateVoiceUi()
             }
-
             override fun onBeginningOfSpeech() = Unit
-
             override fun onRmsChanged(rmsdB: Float) {
-                val scale = (1f + ((rmsdB + 2f) / 36f).coerceIn(0f, 0.16f))
-                micButton?.scaleX = scale
-                micButton?.scaleY = scale
+                val scale = (1f + ((rmsdB + 2f) / 34f).coerceIn(0f, 0.16f))
+                voiceMicButton?.scaleX = scale
+                voiceMicButton?.scaleY = scale
             }
-
             override fun onBufferReceived(buffer: ByteArray?) = Unit
-
             override fun onEndOfSpeech() {
                 isListening = false
-                updateMicVisuals(false)
+                updateVoiceUi()
             }
-
             override fun onError(error: Int) {
                 isListening = false
-                updateMicVisuals(false)
-                statusText?.text = when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH -> "No English speech heard. Tap mic to retry."
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Timed out. Tap mic and speak."
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> getString(R.string.kb_need_mic)
-                    else -> "Could not recognize speech. Tap mic again."
-                }
+                liveVoicePreview = "Didn't catch that. Tap mic to speak again."
+                statusText?.text = "Tap mic to retry"
+                updateVoiceUi()
             }
-
             override fun onResults(results: Bundle?) {
                 isListening = false
-                updateMicVisuals(false)
-                val raw = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    .orEmpty()
-                    .trim()
-                if (raw.isNotEmpty()) {
-                    commitDictatedEnglish(raw)
-                }
+                val raw = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
+                if (raw.isNotEmpty()) commitDictatedEnglish(raw)
+                updateVoiceUi()
             }
-
             override fun onPartialResults(partialResults: Bundle?) {
-                val partial = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    .orEmpty()
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 if (partial.isNotBlank()) {
+                    liveVoicePreview = partial
+                    voicePreviewView?.text = partial
                     statusText?.text = partial
                 }
             }
-
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
 
+        // Strictly English (en-US) for keyboard voice dictation as requested
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
@@ -198,9 +934,8 @@ class VoiceInputMethodService : InputMethodService() {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
-
         isListening = true
-        updateMicVisuals(true)
+        updateVoiceUi()
         sr.startListening(intent)
     }
 
@@ -213,55 +948,181 @@ class VoiceInputMethodService : InputMethodService() {
         }
         speechRecognizer = null
         isListening = false
-        updateMicVisuals(false)
+        updateVoiceUi()
+    }
+
+    private fun updateVoiceUi() {
+        val density = resources.displayMetrics.density
+        voiceMicButton?.background = themeStyle.roundedDrawable(
+            fillColor = if (isListening) themeStyle.listeningBgColor else themeStyle.accentBgColor,
+            radiusDp = 42f,
+            density = density
+        )
+        voiceMicButton?.scaleX = 1f
+        voiceMicButton?.scaleY = 1f
+        voicePreviewView?.text = liveVoicePreview.ifBlank {
+            if (isListening) "Listening in English…" else "Tap mic to speak in English (${sentenceMode.displayName})"
+        }
+        renderToolbar()
     }
 
     private fun commitDictatedEnglish(rawSpoken: String) {
+        val lower = rawSpoken.lowercase().trim()
+        when (lower) {
+            "delete last word", "erase last word" -> {
+                deleteLastWord(); statusText?.text = "Deleted last word"; liveVoicePreview = "Deleted last word."; return
+            }
+            "delete last sentence", "erase last sentence" -> {
+                deleteLastSentence(); statusText?.text = "Deleted sentence"; liveVoicePreview = "Deleted last sentence."; return
+            }
+            "undo", "undo fix" -> {
+                revertLastGrammarFix(); return
+            }
+            "clear all", "delete all" -> {
+                currentInputConnection?.deleteSurroundingText(250, 0)
+                statusText?.text = "Cleared text"
+                liveVoicePreview = "Cleared text."
+                refreshSuggestions()
+                return
+            }
+            "new line", "next line" -> {
+                commitRaw("\n"); liveVoicePreview = "Inserted new line."; return
+            }
+            "send", "send it", "press enter" -> {
+                handleEnterAction(); liveVoicePreview = "Sent."; return
+            }
+        }
+
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
         val needsLeadingSpace = before.isNotEmpty() && !before.last().isWhitespace()
 
         val result = if (grammarFixEnabled) {
-            EnglishGrammarFixer.fix(rawSpoken, addEndingPunctuation = true)
+            EnglishGrammarFixer.fix(rawSpoken, addEndingPunctuation = true, sentenceMode = sentenceMode)
         } else {
-            com.example.voice.GrammarFixResult(rawSpoken, rawSpoken, emptyList())
+            GrammarFixResult(rawSpoken, rawSpoken, emptyList())
+        }
+
+        if (!incognitoMode && !isPasswordField) {
+            result.fixed.split(Regex("\\s+")).forEach { token ->
+                OfflineKeyboardDictionary.learnWord(token, incognitoMode = false)
+            }
         }
 
         val prefix = if (needsLeadingSpace) " " else ""
         val committed = prefix + result.fixed
         ic.commitText(committed, 1)
 
-        if (grammarFixEnabled && result.fixed != rawSpoken) {
+        liveVoicePreview = result.fixed
+        if (!incognitoMode && grammarFixEnabled && result.fixed != rawSpoken) {
             lastCommittedFixed = committed
             lastCommittedRaw = prefix + rawSpoken
-            undoButton?.visibility = View.VISIBLE
-            statusText?.text = "Fixed: ${result.fixed}"
+            statusText?.text = "Fixed (${sentenceMode.shortLabel})"
         } else {
             lastCommittedFixed = null
             lastCommittedRaw = null
-            undoButton?.visibility = View.GONE
-            statusText?.text = "Typed: ${result.fixed}"
+            statusText?.text = if (incognitoMode) "Typed (Incognito)" else "Typed (EN)"
         }
+        renderToolbar()
+        refreshSuggestions()
+    }
+
+    private fun deleteLastWord() {
+        val before = currentInputConnection?.getTextBeforeCursor(50, 0)?.toString().orEmpty()
+        val trimmed = before.trimEnd()
+        val lastSpace = trimmed.lastIndexOfAny(charArrayOf(' ', '\n'))
+        val countToDelete = if (lastSpace >= 0) before.length - lastSpace else before.length
+        if (countToDelete > 0) {
+            currentInputConnection?.deleteSurroundingText(countToDelete, 0)
+        }
+        refreshSuggestions()
+    }
+
+    private fun deleteLastSentence() {
+        val before = currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+        val trimmed = before.trimEnd()
+        if (trimmed.isEmpty()) return
+        val searchBody = trimmed.dropLast(1)
+        val idx = searchBody.lastIndexOfAny(charArrayOf('.', '!', '?', '\n'))
+        val countToDelete = if (idx >= 0) before.length - (idx + 1) else before.length
+        if (countToDelete > 0) {
+            currentInputConnection?.deleteSurroundingText(countToDelete, 0)
+        }
+        refreshSuggestions()
     }
 
     private fun revertLastGrammarFix() {
         val fixed = lastCommittedFixed ?: return
         val raw = lastCommittedRaw ?: return
         val ic = currentInputConnection ?: return
-
         val before = ic.getTextBeforeCursor(fixed.length, 0)?.toString().orEmpty()
         if (before == fixed) {
             ic.deleteSurroundingText(fixed.length, 0)
             ic.commitText(raw, 1)
-            statusText?.text = "Reverted to raw speech"
+            statusText?.text = "Reverted"
+            liveVoicePreview = raw
         }
         lastCommittedFixed = null
         lastCommittedRaw = null
-        undoButton?.visibility = View.GONE
+        renderToolbar()
+        refreshSuggestions()
     }
 
     private fun commitRaw(text: String) {
         currentInputConnection?.commitText(text, 1)
+        refreshSuggestions()
+    }
+
+    private fun refreshSuggestions() {
+        val container = suggestionsContainer ?: return
+        container.removeAllViews()
+        if (isPasswordField) return
+
+        val before = currentInputConnection?.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+        val endsWithSpace = before.isEmpty() || before.last().isWhitespace()
+        val tokens = before.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val prefix = if (endsWithSpace) "" else tokens.lastOrNull().orEmpty()
+        val prevWord = if (endsWithSpace) tokens.lastOrNull().orEmpty() else tokens.dropLast(1).lastOrNull().orEmpty()
+
+        val suggestions = OfflineKeyboardDictionary.suggest(prefix, prevWord)
+        val density = resources.displayMetrics.density
+        for (item in suggestions.take(8)) {
+            val chip = Button(this).apply {
+                text = item.word
+                isAllCaps = false
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(themeStyle.keyTextColor)
+                background = themeStyle.roundedDrawable(themeStyle.specialKeyBgColor, 8f, density, themeStyle.keyBorderColor)
+                setPadding(KeyboardUiFactory.dp(density, 10f), 0, KeyboardUiFactory.dp(density, 10f), 0)
+                minWidth = 0
+                minimumWidth = 0
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    KeyboardUiFactory.dp(density, 28f)
+                ).apply { marginEnd = KeyboardUiFactory.dp(density, 5f) }
+                setOnClickListener {
+                    triggerHaptic()
+                    val ic = currentInputConnection ?: return@setOnClickListener
+                    if (prefix.isNotEmpty()) ic.deleteSurroundingText(prefix.length, 0)
+                    ic.commitText("${item.word} ", 1)
+                    OfflineKeyboardDictionary.learnWord(item.word, incognitoMode)
+                    refreshSuggestions()
+                }
+            }
+            container.addView(chip)
+        }
+    }
+
+    private fun resolveEnterLabel(): String {
+        val actionId = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+        return when (actionId) {
+            EditorInfo.IME_ACTION_SEND -> "Send"
+            EditorInfo.IME_ACTION_SEARCH -> "Search"
+            EditorInfo.IME_ACTION_GO -> "Go"
+            EditorInfo.IME_ACTION_NEXT -> "Next"
+            EditorInfo.IME_ACTION_DONE -> "Done"
+            else -> "⏎"
+        }
     }
 
     private fun handleEnterAction() {
@@ -279,35 +1140,37 @@ class VoiceInputMethodService : InputMethodService() {
     private fun switchKeyboard() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             if (!switchToNextInputMethod(false)) {
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.showInputMethodPicker()
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
             }
         } else {
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showInputMethodPicker()
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
         }
     }
 
-    private fun updateGrammarButtonUi() {
-        grammarButton?.text = if (grammarFixEnabled) {
-            getString(R.string.kb_grammar_on)
-        } else {
-            getString(R.string.kb_grammar_off)
+    private fun triggerHaptic() {
+        if (hapticsEnabled) {
+            rootView?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }
-        grammarButton?.setTextColor(
-            if (grammarFixEnabled) Color.parseColor("#34D399") else Color.parseColor("#94A3B8")
-        )
     }
 
-    private fun updateMicVisuals(listening: Boolean) {
-        micButton?.setBackgroundResource(
-            if (listening) R.drawable.bg_keyboard_mic_listening else R.drawable.bg_keyboard_mic_idle
-        )
-        micButton?.scaleX = 1f
-        micButton?.scaleY = 1f
-        micLabel?.text = if (listening) "TAP TO STOP" else "ENGLISH VOICE"
-        micLabel?.setTextColor(
-            if (listening) Color.parseColor("#FCA5A5") else Color.parseColor("#94A3B8")
-        )
+    private fun registerClipboardObserver() {
+        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val listener = ClipboardManager.OnPrimaryClipChangedListener { captureCurrentSystemClip() }
+        clipboardListener = listener
+        runCatching { cb.addPrimaryClipChangedListener(listener) }
+        captureCurrentSystemClip()
+    }
+
+    private fun unregisterClipboardObserver() {
+        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboardListener?.let { runCatching { cb.removePrimaryClipChangedListener(it) } }
+        clipboardListener = null
+    }
+
+    private fun captureCurrentSystemClip() {
+        if (incognitoMode || isPasswordField) return
+        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val text = runCatching { cb.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty() }.getOrDefault("")
+        if (text.isNotBlank()) KeyboardClipboardStore.record(text, incognitoMode = false)
     }
 }

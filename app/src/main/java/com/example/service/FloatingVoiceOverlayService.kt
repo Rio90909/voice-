@@ -29,15 +29,20 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.accessibility.VoicePilotAccessibilityService
 import com.example.data.VoicePilotPreferences
+import com.example.security.PendingConfirmation
+import com.example.security.SafetyRunner
 import com.example.voice.OwnerVoiceProfileEngine
 import com.example.voice.SpeechRecognitionController
+import com.example.voice.VoiceCommand
 import com.example.voice.VoiceCommandExecutor
 import com.example.voice.VoiceCommandParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,8 +50,11 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Floating voice trigger button that sits over every app.
- * Tap to listen in English (with optional Owner Voice Lock check), drag to reposition.
+ * Floating voice orb sitting over every app.
+ * - Tap-to-talk default + optional 24/7 Always-Listening mode
+ * - Owner-only voiceprint check
+ * - Auto-pauses when a banking app is on screen
+ * - Read-back-before-send + 60-second silence-means-No confirmation support
  */
 class FloatingVoiceOverlayService : Service() {
 
@@ -61,9 +69,7 @@ class FloatingVoiceOverlayService : Service() {
 
         fun start(context: Context) {
             if (!Settings.canDrawOverlays(context)) return
-            val intent = Intent(context, FloatingVoiceOverlayService::class.java).apply {
-                action = ACTION_START
-            }
+            val intent = Intent(context, FloatingVoiceOverlayService::class.java).apply { action = ACTION_START }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
@@ -72,10 +78,7 @@ class FloatingVoiceOverlayService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, FloatingVoiceOverlayService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            context.startService(Intent(context, FloatingVoiceOverlayService::class.java).apply { action = ACTION_STOP })
         }
     }
 
@@ -94,6 +97,7 @@ class FloatingVoiceOverlayService : Service() {
     private var statusTitle: TextView? = null
     private var statusBody: TextView? = null
     private var isVerifyingOwner = false
+    private var pendingConfirmation: PendingConfirmation? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,45 +105,42 @@ class FloatingVoiceOverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         preferences = VoicePilotPreferences(applicationContext)
-        executor = VoiceCommandExecutor(
-            context = applicationContext,
-            preferences = preferences
-        )
+        executor = VoiceCommandExecutor(applicationContext, preferences)
         speechController = SpeechRecognitionController(applicationContext) { transcript ->
             handleSpokenCommand(transcript)
         }
 
-        // Observe live speech recognition state to update floating orb and transcript pill
+        serviceScope.launch {
+            VoicePilotAccessibilityService.bankingPaused.collect { paused ->
+                if (paused) {
+                    speechController.stopListening()
+                    pendingConfirmation = null
+                    showPill("Banking Guard", "VoicePilot paused automatically.", autoHideMs = 3500L)
+                }
+            }
+        }
+
         serviceScope.launch {
             speechController.state.collect { st ->
                 micButton?.setBackgroundResource(
-                    if (st.isListening || isVerifyingOwner) {
-                        R.drawable.bg_keyboard_mic_listening
-                    } else {
-                        R.drawable.bg_keyboard_mic_idle
-                    }
+                    if (st.isListening || isVerifyingOwner) R.drawable.bg_keyboard_mic_listening
+                    else R.drawable.bg_keyboard_mic_idle
                 )
                 if (st.isListening) {
                     val body = st.partialText.ifBlank { getString(R.string.listening_now) }
-                    showPill("Listening (English)", body, autoHideMs = 0L)
+                    showPill("Listening (${st.activeLanguageLabel})", body, autoHideMs = 0L)
                 } else if (st.lastError != null) {
-                    showPill("VoicePilot", st.lastError, autoHideMs = 3200L)
+                    showPill("VoicePilot", st.lastError, autoHideMs = 2800L)
                 }
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP || !Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
-
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
         startForegroundSafely()
         attachOverlayIfNeeded()
         _isRunning.value = true
@@ -160,11 +161,7 @@ class FloatingVoiceOverlayService : Service() {
         createNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIF_ID, notification)
         }
@@ -177,21 +174,18 @@ class FloatingVoiceOverlayService : Service() {
                 getString(R.string.floating_notif_channel),
                 NotificationManager.IMPORTANCE_LOW
             )
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(): Notification {
         val openPending = PendingIntent.getActivity(
-            this,
-            0,
+            this, 0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val stopPending = PendingIntent.getService(
-            this,
-            1,
+            this, 1,
             Intent(this, FloatingVoiceOverlayService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -208,7 +202,6 @@ class FloatingVoiceOverlayService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayIfNeeded() {
         if (overlayView != null) return
-
         val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_orb, null)
         micButton = view.findViewById(R.id.floating_mic_button)
         statusPill = view.findViewById(R.id.floating_status_pill)
@@ -226,8 +219,7 @@ class FloatingVoiceOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             layoutType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -244,62 +236,52 @@ class FloatingVoiceOverlayService : Service() {
         micButton?.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = params.x
-                    startY = params.y
-                    touchStartX = event.rawX
-                    touchStartY = event.rawY
-                    moved = false
-                    true
+                    startX = params.x; startY = params.y
+                    touchStartX = event.rawX; touchStartY = event.rawY
+                    moved = false; true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchStartX).toInt()
                     val dy = (event.rawY - touchStartY).toInt()
                     if (abs(dx) > 14 || abs(dy) > 14) {
                         moved = true
-                        params.x = startX + dx
-                        params.y = startY + dy
+                        params.x = startX + dx; params.y = startY + dy
                         windowManager.updateViewLayout(view, params)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        onFloatingMicTapped()
-                    }
+                    if (!moved) onFloatingMicTapped()
                     true
                 }
                 else -> false
             }
         }
-
         overlayView = view
         windowManager.addView(view, params)
     }
 
     private fun detachOverlay() {
-        overlayView?.let { view ->
-            try {
-                windowManager.removeView(view)
-            } catch (_: Exception) {
-            }
-        }
+        overlayView?.let { runCatching { windowManager.removeView(it) } }
         overlayView = null
     }
 
     private fun onFloatingMicTapped() {
+        if (VoicePilotAccessibilityService.bankingPaused.value) {
+            showPill("Banking Guard", "VoicePilot is paused on banking apps.", autoHideMs = 3000L)
+            return
+        }
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
-            showPill("Microphone Needed", "Open VoicePilot to allow microphone.", autoHideMs = 3500L)
+            showPill("Microphone Needed", "Allow microphone in VoicePilot.", autoHideMs = 3200L)
             return
         }
-
         if (speechController.state.value.isListening) {
             speechController.stopListening()
             hidePill()
             return
         }
-
         if (isVerifyingOwner) return
 
         serviceScope.launch {
@@ -308,14 +290,11 @@ class FloatingVoiceOverlayService : Service() {
                 isVerifyingOwner = true
                 micButton?.setBackgroundResource(R.drawable.bg_keyboard_mic_listening)
                 showPill("Owner Voice Check", "Speak briefly to verify your voice…", autoHideMs = 0L)
-                val capture = OwnerVoiceProfileEngine.captureVoiceprint(
-                    context = applicationContext,
-                    durationMs = 1500L
-                )
+                val capture = OwnerVoiceProfileEngine.captureVoiceprint(applicationContext, durationMs = 1500L)
                 isVerifyingOwner = false
                 if (!capture.success) {
                     micButton?.setBackgroundResource(R.drawable.bg_keyboard_mic_idle)
-                    showPill("Voice Lock", capture.errorMessage ?: "No speech heard.", autoHideMs = 3000L)
+                    showPill("Voice Lock", capture.errorMessage ?: "No speech heard.", autoHideMs = 2800L)
                     return@launch
                 }
                 val verification = OwnerVoiceProfileEngine.verifyVoiceprint(
@@ -326,20 +305,57 @@ class FloatingVoiceOverlayService : Service() {
                 )
                 if (!verification.isOwner) {
                     micButton?.setBackgroundResource(R.drawable.bg_keyboard_mic_idle)
-                    showPill("Ignored — Not Owner", verification.message, autoHideMs = 3600L)
+                    showPill("Ignored — Not Owner", verification.message, autoHideMs = 3200L)
                     return@launch
                 }
-                showPill("Owner Verified", "Listening for your English command…", autoHideMs = 0L)
             }
-            speechController.startListening()
+            speechController.startListening(settings.speechLanguageTag)
         }
     }
 
     private fun handleSpokenCommand(transcript: String) {
         serviceScope.launch {
-            val command = VoiceCommandParser.parse(transcript)
-            val outcome = executor.execute(command)
-            showPill(outcome.title, outcome.detail, autoHideMs = 3800L)
+            val parsed = VoiceCommandParser.parse(transcript)
+            val activePending = pendingConfirmation
+            if (activePending != null && !activePending.isExpired() && parsed is VoiceCommand.ConfirmAnswer) {
+                pendingConfirmation = null
+                if (parsed.confirmed) {
+                    if (activePending.requiresMoneyGate) SafetyRunner.armMoneyGateFromYes()
+                    val result = activePending.onConfirm()
+                    showPill("Confirmed", result, autoHideMs = 3200L)
+                    if (preferences.getSnapshot().speakFeedbackEnabled) executor.speakAloud(result)
+                } else {
+                    SafetyRunner.disarmMoneyGate()
+                    showPill("Cancelled", "Action cancelled.", autoHideMs = 2600L)
+                }
+                maybeContinueAlwaysListening()
+                return@launch
+            }
+
+            val outcome = executor.execute(parsed, rawTranscript = transcript)
+            if (outcome.pendingConfirmation != null) {
+                pendingConfirmation = outcome.pendingConfirmation
+                showPill(outcome.title, outcome.detail, autoHideMs = 60_000L)
+                // Listen again for Yes/No confirmation
+                delay(1200L)
+                if (pendingConfirmation != null && !VoicePilotAccessibilityService.bankingPaused.value) {
+                    val lang = preferences.getSnapshot().speechLanguageTag
+                    speechController.startListening(lang)
+                }
+            } else {
+                showPill(outcome.title, outcome.detail, autoHideMs = 3400L)
+                maybeContinueAlwaysListening()
+            }
+        }
+    }
+
+    private suspend fun maybeContinueAlwaysListening() {
+        val settings = preferences.getSnapshot()
+        if (settings.alwaysListeningEnabled && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value) {
+            delay(1400L)
+            if (!speechController.state.value.isListening && _isRunning.value) {
+                speechController.startListening(settings.speechLanguageTag)
+            }
         }
     }
 
@@ -349,9 +365,9 @@ class FloatingVoiceOverlayService : Service() {
         statusBody?.text = body
         statusPill?.visibility = View.VISIBLE
         if (autoHideMs > 0L) {
-            val runnable = Runnable { hidePill() }
-            hidePillRunnable = runnable
-            mainHandler.postDelayed(runnable, autoHideMs)
+            val r = Runnable { hidePill() }
+            hidePillRunnable = r
+            mainHandler.postDelayed(r, autoHideMs)
         }
     }
 
