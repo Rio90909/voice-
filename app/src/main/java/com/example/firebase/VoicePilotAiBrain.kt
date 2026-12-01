@@ -255,6 +255,117 @@ class VoicePilotAiBrain(private val context: Context) {
         }
     }
 
+    // v3 Phase 2 fix #29: profile context in the prompt, so answers fit Rio:
+    // his name, his languages, DMD hands-free need, short spoken replies.
+    fun profilePromptBlock(persona: UserPersonaProfile, displayName: String): String = buildString {
+        append("The user is $displayName. He has Duchenne muscular dystrophy and cannot ")
+        append("move his hands well, so everything must work hands-free by voice. ")
+        append("He speaks English and Urdu (Roman Urdu too). Keep every reply short, ")
+        append("plain, and spoken aloud — under 35 words unless he asks for more. ")
+        append("Never list long options. Never repeat yourself. ")
+        append("His own words about himself: ${persona.userBioText}. ")
+        append("Assistant character: ${persona.voiceCharacter}.")
+    }
+
+    // v3 Phase 2 fix #22: AI chat with history — the brain answers with the
+    // last few turns in context, so follow-ups ("and what about tomorrow?")
+    // still make sense. Falls back to BYOK keys, then the offline brain.
+    suspend fun askChat(
+        history: List<Pair<String, String>>,
+        userMessage: String,
+        persona: UserPersonaProfile,
+        displayName: String,
+        offlineOnly: Boolean = false
+    ): String {
+        if (offlineOnly || !isOnline()) {
+            return offlineChatReply(userMessage)
+        }
+        val prompt = buildString {
+            append(profilePromptBlock(persona, displayName)).append("\n")
+            append("You are VoicePilot, a friendly AI assistant chatting with $displayName.\n")
+            history.takeLast(10).forEach { (who, text) ->
+                append(if (who == "user") "USER: " else "ASSISTANT: ").append(text).append("\n")
+            }
+            append("USER: ").append(userMessage)
+        }
+        return try {
+            val response = withTimeout(45_000L) { fastModel.generateContent(prompt) }
+            response.text?.trim()?.takeIf { it.isNotBlank() } ?: offlineChatReply(userMessage)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Chat via Firebase AI failed, trying BYOK", e)
+            tryByokOrOfflineFallback(userMessage, e.localizedMessage ?: "AI unavailable").reply
+        }
+    }
+
+    private fun offlineChatReply(userMessage: String): String {
+        val lower = userMessage.lowercase()
+        return when {
+            lower.contains("hello") || lower.contains("hi") || lower.contains("salam") ->
+                "Hello Rio, I am here — on-device mode, no internet right now."
+            lower.contains("time") -> "I cannot check the time offline, but I am listening."
+            lower.contains("who are you") -> "I am VoicePilot, your hands-free voice assistant, running on your phone."
+            else -> "I am offline right now, so I can only answer simply: I heard you say \"$userMessage\". Try again when you are online for a full answer."
+        }
+    }
+
+    // v3 Phase 2 fix #23: translator — speak/type in one language, get the
+    // other, spoken aloud. Runs on the AI brain; offline it uses a small
+    // built-in Urdu/English phrase map for common words.
+    suspend fun translateText(text: String, fromTag: String, toTag: String): String {
+        if (text.isBlank()) return ""
+        if (!isOnline()) return offlineTranslate(text, fromTag, toTag)
+        val fromName = languageName(fromTag)
+        val toName = languageName(toTag)
+        return try {
+            val response = withTimeout(30_000L) {
+                polishModel.generateContent(
+                    "Translate this text from $fromName to $toName. Return ONLY the translation, nothing else:\n$text"
+                )
+            }
+            response.text?.trim()?.takeIf { it.isNotBlank() } ?: offlineTranslate(text, fromTag, toTag)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Translate failed, offline fallback", e)
+            offlineTranslate(text, fromTag, toTag)
+        }
+    }
+
+    fun languageName(tag: String): String = when (tag) {
+        "en-US" -> "English"
+        "ur-PK" -> "Urdu"
+        "hi-IN" -> "Hindi"
+        "ar-SA" -> "Arabic"
+        else -> "English"
+    }
+
+    private fun offlineTranslate(text: String, fromTag: String, toTag: String): String {
+        if (fromTag == toTag) return text
+        val urduToEnglish = mapOf(
+            "salam" to "hello", "shukriya" to "thank you", "meharbani" to "please",
+            "kaisa hai" to "how are you", "theek hai" to "okay", "acha" to "good",
+            "neeche jao" to "go down", "upar jao" to "go up", "band kar do" to "close it",
+            "kholo" to "open", "ghar" to "home", "pani" to "water", "khaana" to "food"
+        )
+        val englishToUrdu = urduToEnglish.entries.associate { (k, v) -> v to k }
+        val map = if (fromTag == "ur-PK") urduToEnglish else englishToUrdu
+        val lower = text.trim().lowercase()
+        return map[lower] ?: map.entries.firstOrNull { (k, _) -> lower.contains(k) }
+            ?.let { text.replace(it.key, it.value, ignoreCase = true) }
+            ?: "Offline: I only know a few common words without internet. Say a short common phrase."
+    }
+
+    // v3 Phase 2 fix #29: offline fallback must be automatic — the caller
+    // already falls back, this just names the mode for the UI pill.
+    fun currentMode(offlineOnly: Boolean, cloudMode: String): String = when {
+        offlineOnly || cloudMode == "moon" -> "Moon mode"
+        cloudMode == "cloud" -> "Cloud mode"
+        !isOnline() -> "Moon mode"
+        else -> "Cloud mode"
+    }
+
     /**
      * BiBi-Keyboard style AI dictation polish with instant offline grammar fallback.
      */
@@ -334,10 +445,11 @@ class VoicePilotAiBrain(private val context: Context) {
             }
         }
 
-        val apiKey = KeystoreCryptoManager.loadProviderKey(context, provider.id)
-        if (apiKey.isNullOrBlank()) {
+        val apiKeys = KeystoreCryptoManager.loadProviderKeys(context, provider.id)
+        if (apiKeys.isEmpty()) {
             return@withContext ProviderTestResult(false, "No encrypted key saved for ${provider.displayName}.", 0L)
         }
+        val apiKey = apiKeys.first()
 
         // v3 fix #10: Gemini's own API authenticates with the x-goog-api-key
         // header, not Bearer. A Bearer test against Google always fails.
@@ -382,13 +494,13 @@ class VoicePilotAiBrain(private val context: Context) {
         }
     }
 
+    // v3 Phase 2 fix #21: rotate through ALL saved keys per provider
+    // (up to 10 each). A key that is rejected / rate-limited is skipped and
+    // the next key is tried, then the next provider, then the offline brain.
     private suspend fun tryByokOrOfflineFallback(userSpeech: String, reason: String): AiBrainDecision {
-        // v3 fix #10: Gemini direct key FIRST (most reliable free route), then
-        // Groq / OpenRouter / OpenAI / Hugging Face user keys in order.
         val byokOrder = listOf(ByokProvider.GEMINI_DIRECT, ByokProvider.GROQ, ByokProvider.OPENROUTER, ByokProvider.OPENAI, ByokProvider.HUGGINGFACE)
         for (provider in byokOrder) {
-            val key = KeystoreCryptoManager.loadProviderKey(context, provider.id)
-            if (!key.isNullOrBlank()) {
+            for (key in KeystoreCryptoManager.loadProviderKeys(context, provider.id)) {
                 val reply = if (provider == ByokProvider.GEMINI_DIRECT) {
                     callGeminiDirectByok(key, userSpeech)
                 } else {
