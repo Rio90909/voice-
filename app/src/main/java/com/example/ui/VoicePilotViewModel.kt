@@ -1027,6 +1027,8 @@ class VoicePilotViewModel(
     fun setGrammarFixEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setGrammarFixEnabled(enabled) } }
     fun setSpeakFeedbackEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setSpeakFeedbackEnabled(enabled) } }
     fun setAlwaysListeningEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setAlwaysListeningEnabled(enabled) } }
+    // v3 fix #37 — floating mic-only voice typing switch.
+    fun setVoiceTypingMicEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setVoiceTypingMicEnabled(enabled) } }
     fun setDrivingModeEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setDrivingModeEnabled(enabled) } }
     fun setOfflineOnlyMode(enabled: Boolean) { viewModelScope.launch { preferences.setOfflineOnlyMode(enabled) } }
     fun setSpeechRate(rate: Float) { viewModelScope.launch { preferences.setSpeechRate(rate) } }
