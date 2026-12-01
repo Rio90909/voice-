@@ -75,10 +75,13 @@ class VoiceInputMethodService : InputMethodService() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var grammarFixEnabled = true
+    private var autoCapitalizeEnabled = false
     private var incognitoMode = false
     private var hapticsEnabled = true
     private var isPasswordField = false
-    private var shiftState = ShiftState.ONCE
+    // v4.1 (#71): start in SMALL letters — Rio chooses capitals with the
+    // shift key or the Aa pill; the keyboard never forces big letters.
+    private var shiftState = ShiftState.OFF
     private var lastShiftTapMs = 0L
 
     private var panelMode = KeyboardPanelMode.QWERTY
@@ -190,6 +193,7 @@ class VoiceInputMethodService : InputMethodService() {
         imeScope.launch {
             val prefs = VoicePilotPreferences(applicationContext).getSnapshot()
             grammarFixEnabled = prefs.grammarFixEnabled
+            autoCapitalizeEnabled = prefs.autoCapitalizeEnabled
             incognitoMode = prefs.incognitoKeyboard
             themeStyle = KeyboardThemeStyle.fromId(prefs.keyboardTheme)
             sentenceMode = SentenceMode.fromId(prefs.keyboardSentenceMode)
@@ -399,6 +403,31 @@ class VoiceInputMethodService : InputMethodService() {
                 statusText?.text = if (grammarFixEnabled) "Offline Grammar Fix ON" else "Grammar Fix OFF"
                 imeScope.launch { VoicePilotPreferences(applicationContext).setGrammarFixEnabled(grammarFixEnabled) }
                 renderToolbar()
+            }
+        )
+
+        // v4.1 (#71): the capital/small choice, right on the keyboard.
+        // "aa" = small letters (default). Tap for "Aa" = capital after
+        // ". " / "? " / "! " / new line, like a normal keyboard.
+        // The shift key always works too: tap once = one capital,
+        // double-tap = CAPS LOCK, tap again = small letters.
+        bar.addView(
+            KeyboardUiFactory.createToolbarPill(
+                context = this,
+                theme = themeStyle,
+                density = density,
+                label = if (autoCapitalizeEnabled) "Aa ON" else "aa OFF",
+                textColorOverride = if (autoCapitalizeEnabled) themeStyle.mintAccentColor else themeStyle.mutedTextColor
+            ) {
+                triggerHaptic()
+                autoCapitalizeEnabled = !autoCapitalizeEnabled
+                statusText?.text = if (autoCapitalizeEnabled) "Auto Capital ON" else "Small letters — Auto Capital OFF"
+                imeScope.launch { VoicePilotPreferences(applicationContext).setAutoCapitalizeEnabled(autoCapitalizeEnabled) }
+                if (!autoCapitalizeEnabled && shiftState == ShiftState.ONCE) {
+                    shiftState = ShiftState.OFF
+                }
+                renderToolbar()
+                refreshShiftLabels()
             }
         )
 
@@ -614,7 +643,8 @@ class VoiceInputMethodService : InputMethodService() {
             val out = if (isUpper) ch.uppercase() else ch
             row3.addView(
                 KeyboardUiFactory.createKeyButton(this, themeStyle, density, out, weight = 1f, heightDp = 48f) {
-                    typeCharacter(out)
+                    // v4.1 (#71): case at tap time, not build time.
+                    typeCharacter(if (shiftState != ShiftState.OFF) ch.uppercase() else ch)
                 }
             )
         }
@@ -806,7 +836,10 @@ class VoiceInputMethodService : InputMethodService() {
                         weight = 1f,
                         heightDp = heightDp,
                         textSizeSp = textSizeSp,
-                        onClick = { typeCharacter(ch) },
+                        // v4.1 (#71): case is decided AT TAP TIME from the
+                        // live shift state — the old code froze the case when
+                        // the row was built, so keys looked small but typed big.
+                        onClick = { typeCharacter(if (shiftState != ShiftState.OFF) raw.uppercase() else raw) },
                         onLongPress = if (corner != null && onLongPressChar != null) {
                             { onLongPressChar(corner) }
                         } else null
@@ -822,7 +855,7 @@ class VoiceInputMethodService : InputMethodService() {
                         weight = 1f,
                         heightDp = heightDp,
                         textSizeSp = textSizeSp
-                    ) { typeCharacter(ch) }
+                    ) { typeCharacter(if (shiftState != ShiftState.OFF) raw.uppercase() else raw) }
                 )
             }
         }
@@ -1155,7 +1188,8 @@ class VoiceInputMethodService : InputMethodService() {
     }
 
     private fun updateAutoCapitalizeState() {
-        if (shiftState == ShiftState.CAPS_LOCK || isPasswordField) return
+        // v4.1 (#71): auto-capitalise only when Rio turned it on (Aa pill).
+        if (shiftState == ShiftState.CAPS_LOCK || isPasswordField || !autoCapitalizeEnabled) return
         val before = currentInputConnection?.getTextBeforeCursor(3, 0)?.toString().orEmpty()
         val shouldCap = before.isEmpty() || before.endsWith(". ") || before.endsWith("? ") ||
             before.endsWith("! ") || before.endsWith("\n")

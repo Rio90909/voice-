@@ -37,6 +37,9 @@ data class VoicePilotSettings(
     val ownerThreshold: Float = 0.72f,
     val ownerPassphrase: String = "",
     val grammarFixEnabled: Boolean = true,
+    // v4.1 (#71): auto-capitalise after ". " is Rio's CHOICE — OFF by
+    // default so the keyboard types small letters unless he turns it on.
+    val autoCapitalizeEnabled: Boolean = false,
     val incognitoKeyboard: Boolean = false,
     val keyboardTheme: String = "pink_rose",
     val keyboardSentenceMode: String = "NATURAL",
@@ -88,6 +91,7 @@ class VoicePilotPreferences(private val context: Context) {
         val OWNER_THRESHOLD = floatPreferencesKey("owner_threshold")
         val OWNER_PASSPHRASE = stringPreferencesKey("owner_passphrase")
         val GRAMMAR_FIX_ENABLED = booleanPreferencesKey("grammar_fix_enabled")
+        val AUTO_CAPITALIZE = booleanPreferencesKey("auto_capitalize_enabled")
         val INCOGNITO_KEYBOARD = booleanPreferencesKey("incognito_keyboard")
         val KEYBOARD_THEME = stringPreferencesKey("keyboard_theme")
         val KEYBOARD_SENTENCE_MODE = stringPreferencesKey("keyboard_sentence_mode")
@@ -125,6 +129,7 @@ class VoicePilotPreferences(private val context: Context) {
             ownerThreshold = prefs[Keys.OWNER_THRESHOLD] ?: 0.72f,
             ownerPassphrase = prefs[Keys.OWNER_PASSPHRASE].orEmpty(),
             grammarFixEnabled = prefs[Keys.GRAMMAR_FIX_ENABLED] ?: true,
+            autoCapitalizeEnabled = prefs[Keys.AUTO_CAPITALIZE] ?: false,
             incognitoKeyboard = prefs[Keys.INCOGNITO_KEYBOARD] ?: false,
             keyboardTheme = prefs[Keys.KEYBOARD_THEME] ?: "pink_rose",
             keyboardSentenceMode = prefs[Keys.KEYBOARD_SENTENCE_MODE] ?: "NATURAL",
@@ -185,6 +190,10 @@ class VoicePilotPreferences(private val context: Context) {
 
     suspend fun setGrammarFixEnabled(enabled: Boolean) {
         context.voicePilotDataStore.edit { prefs -> prefs[Keys.GRAMMAR_FIX_ENABLED] = enabled }
+    }
+
+    suspend fun setAutoCapitalizeEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.AUTO_CAPITALIZE] = enabled }
     }
 
     suspend fun setIncognitoKeyboard(enabled: Boolean) {
