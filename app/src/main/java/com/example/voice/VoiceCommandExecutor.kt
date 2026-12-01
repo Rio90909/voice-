@@ -511,6 +511,19 @@ class VoiceCommandExecutor(
     }
 
     private fun handleScroll(a11y: VoicePilotAccessibilityService?, direction: ScrollDirection): CommandExecutionOutcome {
+        // v3 Phase 3 fix #35 audit: TOP used to do a single backward scroll
+        // (scrollScreen(forward=false)) — it never reached the top. It now
+        // repeats "up" until the screen stops moving. DOWN/UP go through
+        // the rewritten scrollScreen (gesture first, verified movement).
+        if (direction == ScrollDirection.TOP) {
+            val inAppOk = InAppScreenRegistry.performScroll(direction)
+            val ok = inAppOk || (a11y?.scrollToTop() ?: false)
+            return if (ok) {
+                CommandExecutionOutcome(true, "Went to top", "Went to top.", "Went to top.")
+            } else {
+                CommandExecutionOutcome(false, "Cannot Scroll", "Nothing scrollable here.")
+            }
+        }
         val inAppOk = InAppScreenRegistry.performScroll(direction)
         val ok = inAppOk || (a11y?.scrollScreen(forward = direction == ScrollDirection.DOWN) ?: false)
         val label = when (direction) {
@@ -879,6 +892,12 @@ class VoiceCommandExecutor(
     private fun handleTextEdit(a11y: VoicePilotAccessibilityService?, kind: String): CommandExecutionOutcome {
         if (a11y == null) {
             return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to edit text across apps.")
+        }
+        // v3 Phase 3 fix #34 — "send" has no text-box action; tap the on-screen
+        // Send button by label instead (works in WhatsApp, Messages, Chrome…).
+        if (kind == "send") {
+            val (ok, msg) = a11y.tapByWords("send")
+            return CommandExecutionOutcome(ok, if (ok) "Sent" else "Send Button Not Found", msg, msg)
         }
         val (ok, msg) = a11y.performFocusedTextEdit(kind)
         return CommandExecutionOutcome(ok, if (ok) "Text Updated" else "Edit Unavailable", msg, msg)
