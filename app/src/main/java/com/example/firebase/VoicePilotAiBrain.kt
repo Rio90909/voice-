@@ -198,7 +198,8 @@ class VoicePilotAiBrain(private val context: Context) {
         persona: UserPersonaProfile,
         memories: List<VoiceMemoryItem>,
         screenButtons: List<String>,
-        offlineOnly: Boolean = false
+        offlineOnly: Boolean = false,
+        displayName: String = "Rio"
     ): AiBrainDecision {
         if (offlineOnly || !isOnline()) {
             return AiBrainDecision(
@@ -219,31 +220,47 @@ class VoicePilotAiBrain(private val context: Context) {
             userSpeech.contains("compare", ignoreCase = true) ||
             userSpeech.contains("plan", ignoreCase = true)
 
-        // v3 Phase 4 fix #38 — the saved Direct Gemini key goes FIRST, before
-        // Firebase AI Logic (App Check can block Firebase). Only if the key
-        // is missing or fails do we try Firebase, then the other keys.
-        val directReply = tryDirectKey(
-            systemPrompt = "$NATURAL_TALK\n${profilePromptBlock(persona, "Rio")}",
+        val memoryBlock = memories.filter { it.status == "active" }.take(8).joinToString("; ") { it.fact }
+        val buttonsBlock = screenButtons.take(15).joinToString(", ")
+
+        // v3 Phase 4 fix #38 + Gemini review fix — the saved Direct Gemini
+        // key goes FIRST, before Firebase AI Logic (App Check can block
+        // Firebase). BUT it must answer in the same JSON shape Firebase
+        // returns (reply + confidence + suggestedAction + target), with the
+        // same memory and screen buttons in the prompt — otherwise an
+        // AI-routed command like "tap Send" would come back as a plain
+        // chat reply with no action. If the key is missing, the JSON is
+        // bad, or the call fails, we fall through to Firebase as before.
+        val directJson = tryDirectKeyJson(
+            systemPrompt = buildString {
+                append("$NATURAL_TALK\n${profilePromptBlock(persona, displayName)}\n")
+                append("You are VoicePilot, a hands-free Android voice assistant.\n")
+                if (memoryBlock.isNotBlank()) append("MEMORY: $memoryBlock\n")
+                if (buttonsBlock.isNotBlank()) append("SCREEN BUTTONS: $buttonsBlock\n")
+                append("Reply ONLY with JSON, nothing else: {\"reply\": \"short answer under 20 words\", \"confidence\": 0.9, \"suggestedAction\": \"answer\", \"target\": \"\"}. ")
+                append("suggestedAction must be one of: answer, tap, open_app, search_chrome, search_facebook, send_whatsapp, remember, clarify. ")
+                append("Never repeat yourself, never repeat the user's words, never list example commands. Support English and Urdu.")
+            },
             userText = userSpeech
         )
-        if (directReply != null) {
-            return AiBrainDecision(
-                reply = directReply,
-                modelUsed = "Gemini Direct (Your Key)",
-                confidence = 0.88,
-                suggestedAction = "answer",
-                target = "",
-                offlineFallback = false,
-                sourceNote = "Answered by your own Gemini key."
-            )
+        if (directJson != null) {
+            val rawReply = directJson.optString("reply", "").trim()
+            if (rawReply.isNotBlank()) {
+                return AiBrainDecision(
+                    reply = rawReply,
+                    modelUsed = "Gemini Direct (Your Key)",
+                    confidence = directJson.optDouble("confidence", 0.85).coerceIn(0.0, 1.0),
+                    suggestedAction = directJson.optString("suggestedAction", "answer"),
+                    target = directJson.optString("target", ""),
+                    offlineFallback = false,
+                    sourceNote = "Answered by your own Gemini key."
+                )
+            }
         }
 
         val useSmart = isComplex && !warm
         val selectedModelName = if (useSmart) "Gemini 3.8 Flash" else "Gemini 3.5 Flash-Lite"
         val model = if (useSmart) smartModel else fastModel
-
-        val memoryBlock = memories.filter { it.status == "active" }.take(8).joinToString("; ") { it.fact }
-        val buttonsBlock = screenButtons.take(15).joinToString(", ")
 
         val prompt = buildString {
             append("You are VoicePilot, a hands-free Android voice assistant.\n")
@@ -532,7 +549,11 @@ class VoicePilotAiBrain(private val context: Context) {
                     )
                     put(
                         "generationConfig",
-                        JSONObject().apply { put("maxOutputTokens", 10) }
+                        // Gemini review fix — 10 tokens is too small for a
+                        // thinking model to answer at all, and the test only
+                        // checked HTTP success, so it could pass with an
+                        // empty reply. 50 tokens + a real text check.
+                        JSONObject().apply { put("maxOutputTokens", 50) }
                     )
                 }
                 val req = Request.Builder()
@@ -542,10 +563,20 @@ class VoicePilotAiBrain(private val context: Context) {
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     val ms = System.currentTimeMillis() - start
-                    if (resp.isSuccessful) {
-                        ProviderTestResult(true, "${provider.displayName} connected — it answers (${ms} ms).", ms)
-                    } else {
+                    if (!resp.isSuccessful) {
                         ProviderTestResult(false, "${provider.displayName} rejected the chat call (HTTP ${resp.code}).", ms)
+                    } else {
+                        val text = runCatching {
+                            JSONObject(resp.body?.string().orEmpty())
+                                .optJSONArray("candidates")?.optJSONObject(0)
+                                ?.optJSONObject("content")?.optJSONArray("parts")
+                                ?.optJSONObject(0)?.optString("text").orEmpty().trim()
+                        }.getOrDefault("")
+                        if (text.isNotBlank()) {
+                            ProviderTestResult(true, "${provider.displayName} connected — it answers (${ms} ms).", ms)
+                        } else {
+                            ProviderTestResult(false, "${provider.displayName} connected but gave an empty reply.", ms)
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -621,6 +652,21 @@ class VoicePilotAiBrain(private val context: Context) {
         return null
     }
 
+    // Gemini review fix — Direct-key call that expects a JSON answer
+    // (same shape as the Firebase decision schema). Returns the parsed
+    // JSON, or null so the caller falls through to Firebase.
+    private suspend fun tryDirectKeyJson(systemPrompt: String, userText: String): JSONObject? {
+        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
+        for (key in keys) {
+            val reply = callGeminiDirectByok(key, userText, directModel, systemPrompt, maxTokens = 160)
+            if (reply.isNullOrBlank()) continue
+            val clean = reply.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+            val json = runCatching { JSONObject(clean) }.getOrNull() ?: continue
+            if (json.optString("reply", "").isNotBlank()) return json
+        }
+        return null
+    }
+
     private suspend fun translateViaGeminiDirect(text: String, fromName: String, toName: String): String? {
         val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
         for (key in keys) {
@@ -690,7 +736,11 @@ class VoicePilotAiBrain(private val context: Context) {
                         )
                         put(
                             "generationConfig",
-                            JSONObject().apply { put("maxOutputTokens", 300) }
+                            // Gemini review fix — 300 tokens is too small for
+                            // Gemini 2.5 thinking models: reasoning tokens
+                            // eat the budget and the picture answer comes
+                            // back empty or cut off. 1024 leaves room.
+                            JSONObject().apply { put("maxOutputTokens", 1024) }
                         )
                     }
                     val request = Request.Builder()
@@ -732,7 +782,8 @@ class VoicePilotAiBrain(private val context: Context) {
         apiKey: String,
         userSpeech: String,
         model: String = directModel,
-        systemPrompt: String = NATURAL_TALK
+        systemPrompt: String = NATURAL_TALK,
+        maxTokens: Int = 90
     ): String? =
         withContext(Dispatchers.IO) {
             try {
@@ -754,7 +805,7 @@ class VoicePilotAiBrain(private val context: Context) {
                     )
                     put(
                         "generationConfig",
-                        JSONObject().apply { put("maxOutputTokens", 90) }
+                        JSONObject().apply { put("maxOutputTokens", maxTokens) }
                     )
                 }
                 val request = Request.Builder()

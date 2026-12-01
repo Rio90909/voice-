@@ -40,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -121,15 +122,19 @@ fun AiChatScreen(
         scope.launch {
             val (base64, mime) = withContext(Dispatchers.IO) {
                 runCatching {
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: return@runCatching null
+                    // Gemini review fix — never load the whole photo file
+                    // into memory: read the size from the stream, then
+                    // decode the small bitmap from a fresh stream.
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    context.contentResolver.openInputStream(uri)?.use {
+                        BitmapFactory.decodeStream(it, null, bounds)
+                    }
                     var sample = 1
                     while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1024) sample *= 2
                     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                        ?: return@runCatching null
+                    val bitmap = context.contentResolver.openInputStream(uri)?.use {
+                        BitmapFactory.decodeStream(it, null, opts)
+                    } ?: return@runCatching null
                     val out = ByteArrayOutputStream()
                     bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
                     Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP) to "image/jpeg"
@@ -295,13 +300,17 @@ fun AiChatScreen(
             onDismissRequest = { previewHtml = null },
             title = { Text("Preview", color = PinkRoseText) },
             text = {
+                // Gemini review fix — destroy the preview WebView when the
+                // dialog closes, or it leaks memory on repeated previews.
+                val webView = remember {
+                    WebView(context).apply { settings.javaScriptEnabled = true }
+                }
+                DisposableEffect(webView) {
+                    webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                    onDispose { webView.destroy() }
+                }
                 Box(modifier = Modifier.fillMaxWidth().height(420.dp)) {
-                    AndroidView(factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-                        }
-                    })
+                    AndroidView(factory = { webView })
                 }
             },
             confirmButton = {

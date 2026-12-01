@@ -613,10 +613,14 @@ class VoicePilotAccessibilityService : AccessibilityService() {
             // v3 Phase 4 fix #60 — delete ONE letter (like pressing
             // backspace once). "delete word" already existed; this is the
             // single-letter option Rio asked for.
+            // Gemini review fix — never delete from a placeholder hint, and
+            // never split an emoji in half: drop one whole code point.
             "delete_letter" -> {
+                if (focused.isShowingHintText) return false to "Nothing to delete."
                 val text = focused.text?.toString().orEmpty()
                 if (text.isEmpty()) return false to "Nothing to delete."
-                val kept = text.dropLast(1)
+                val cutAt = text.offsetByCodePoints(text.length, -1)
+                val kept = text.substring(0, cutAt)
                 val args = android.os.Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, kept)
                 }

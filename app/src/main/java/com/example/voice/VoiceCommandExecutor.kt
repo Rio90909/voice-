@@ -389,8 +389,10 @@ class VoiceCommandExecutor(
         if (!force && !settings.speakFeedbackEnabled || text.isBlank()) return false
         // v3 Phase 4 fix #39 — never say the exact same reply twice in a row
         // (the AI used to repeat itself). One copy is enough.
+        // Gemini review fix — force=true is Rio asking to hear it again
+        // (speaker button / "speak it"), so it must NOT be blocked here.
         val now = System.currentTimeMillis()
-        if (text.equals(lastSpokenText, ignoreCase = true) && (now - lastSpokenTimeMs) < 30_000L) return false
+        if (!force && text.equals(lastSpokenText, ignoreCase = true) && (now - lastSpokenTimeMs) < 30_000L) return false
         if (settings.aiVoiceEnabled) {
             val spokeAi = runCatching { geminiVoice.speak(text) }.getOrDefault(false)
             if (spokeAi) {
@@ -540,11 +542,13 @@ class VoiceCommandExecutor(
             }
         }
         var ok = false
-        repeat(steps.coerceIn(1, 5)) {
+        // Gemini review fix — stop at the first failed step instead of
+        // running the rest anyway.
+        for (step in 1..steps.coerceIn(1, 5)) {
             val stepOk = InAppScreenRegistry.performScroll(direction) ||
                 (a11y?.scrollScreen(forward = direction == ScrollDirection.DOWN) ?: false)
             ok = ok || stepOk
-            if (!stepOk) return@repeat
+            if (!stepOk) break
         }
         val label = when (direction) {
             ScrollDirection.DOWN -> "Went down"

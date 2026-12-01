@@ -547,7 +547,8 @@ class VoicePilotViewModel(
                         persona = persona.value,
                         memories = memories.value,
                         screenButtons = visibleScreenButtons.value.map { it.label },
-                        offlineOnly = settings.value.offlineOnlyMode
+                        offlineOnly = settings.value.offlineOnlyMode,
+                        displayName = settings.value.userDisplayName.ifBlank { "Rio" }
                     )
                 }
                 val ms = System.currentTimeMillis() - startMs

@@ -136,6 +136,9 @@ class FloatingVoiceOverlayService : Service() {
         preferences = VoicePilotPreferences(applicationContext)
         executor = VoiceCommandExecutor(applicationContext, preferences)
         aiBrain = VoicePilotAiBrain(applicationContext)
+        // Gemini review fix — the overlay has its own AI brain; keep its
+        // model on the one Rio picked in the AI section, like the app does.
+        aiBrain.directModel = preferences.getSnapshot().aiModel
         // v3 fix #5: ONE shared recognizer for the whole app — the orb and the app
         // never fight for the mic any more. This service is the background consumer.
         speechController = SharedSpeechRecognition.get(applicationContext)
@@ -242,6 +245,9 @@ class FloatingVoiceOverlayService : Service() {
             // v3 Phase 4 fix #47 — invisible voice access: when always
             // listening is on and there is no mic to tap, start listening
             // by itself so the service never sits silent.
+            // Gemini review fix — "Hey AI" outside the app must use the
+            // model Rio picked, not the default. Refresh it every start.
+            aiBrain.directModel = snapshot.aiModel
             if (!micOnlyMode && snapshot.alwaysListeningEnabled &&
                 !speechController.state.value.isListening &&
                 !VoicePilotAccessibilityService.bankingPaused.value

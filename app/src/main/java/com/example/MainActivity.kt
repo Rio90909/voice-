@@ -327,7 +327,8 @@ private fun VoicePilotAuthenticatedApp(
                 if (!useRail) {
                     NavigationBar {
                         navItems.forEach { item ->
-                            val selected = uiState.activeTab == item.tab
+                            val selected = uiState.activeTab == item.tab ||
+                                (item.tab == VoicePilotTab.AI_CHAT && uiState.activeTab in setOf(VoicePilotTab.MEMORY_VAULT, VoicePilotTab.TRANSLATOR, VoicePilotTab.TASKS))
                             NavigationBarItem(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(item.tab) },
@@ -357,7 +358,8 @@ private fun VoicePilotAuthenticatedApp(
                 if (useRail) {
                     NavigationRail(modifier = Modifier.fillMaxHeight()) {
                         navItems.forEach { item ->
-                            val selected = uiState.activeTab == item.tab
+                            val selected = uiState.activeTab == item.tab ||
+                                (item.tab == VoicePilotTab.AI_CHAT && uiState.activeTab in setOf(VoicePilotTab.MEMORY_VAULT, VoicePilotTab.TRANSLATOR, VoicePilotTab.TASKS))
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(item.tab) },
