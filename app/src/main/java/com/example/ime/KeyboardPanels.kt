@@ -6,6 +6,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -143,6 +144,69 @@ object KeyboardUiFactory {
             marginEnd = dp(density, 2.5f)
         }
         setOnClickListener { onClick() }
+    }
+
+    /**
+     * v3 FINAL keyboard — letter key with a small deep-pink number in the
+     * top-right corner (Q=1, W=2, E=3, R=4, T=5, Y=6, U=7, I=8, O=9, P=0).
+     * Tap types the letter; LONG-PRESS types the corner number — there is no
+     * separate number row any more. The corner label is a plain TextView over
+     * the key (not clickable), so touches fall through to the key itself.
+     */
+    fun createLetterKeyButton(
+        context: Context,
+        theme: KeyboardThemeStyle,
+        density: Float,
+        label: String,
+        cornerLabel: String? = null,
+        weight: Float = 1f,
+        heightDp: Float = 44f,
+        textSizeSp: Float = 17f,
+        onClick: () -> Unit,
+        onLongPress: (() -> Unit)? = null
+    ): View {
+        val frame = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(density, heightDp), weight).apply {
+                marginStart = dp(density, 2.5f)
+                marginEnd = dp(density, 2.5f)
+            }
+        }
+        val key = createKeyButton(
+            context = context,
+            theme = theme,
+            density = density,
+            label = label,
+            weight = 1f,
+            heightDp = heightDp,
+            textSizeSp = textSizeSp,
+            onClick = onClick
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        frame.addView(key)
+        if (cornerLabel != null) {
+            frame.addView(TextView(context).apply {
+                text = cornerLabel
+                setTextColor(theme.accentTextColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                ).apply {
+                    topMargin = dp(density, 3f)
+                    rightMargin = dp(density, 5f)
+                }
+            })
+        }
+        if (onLongPress != null) {
+            key.setOnLongClickListener { onLongPress(); true }
+        }
+        return frame
     }
 
     fun buildEmojiDrawer(

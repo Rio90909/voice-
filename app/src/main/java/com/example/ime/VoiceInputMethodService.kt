@@ -8,11 +8,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -52,7 +54,10 @@ private enum class ShiftState { OFF, ONCE, CAPS_LOCK }
 /**
  * VoicePilot Pro All-in-One English Keyboard (InputMethodService):
  * - Strictly English (en-US) voice typing with 100% offline grammar repair & Sentence Modes
- * - Full modern QWERTY text keyboard + Number Row + Shift/CapsLock + Symbols (?123 / =\<)
+ * - v3 Pink Rose QWERTY: numbers ON the letter keys (Q=1..P=0, long-press = number),
+ *   pink 54dp Voice button right of the space bar, long-press SEND shrinks the
+ *   keyboard + shows the options menu (Auto Translate, Grammar Fix, Perfect
+ *   English, GIF, Settings, Clipboard, Voice). No separate number row.
  * - Spacebar cursor trackpad (drag finger on spacebar to move cursor)
  * - Swipe-left or long-press Backspace to delete whole words
  * - Built-in Voice Access toolbar triggers (Show Grid, Show Numbers) from inside any app
@@ -75,6 +80,13 @@ class VoiceInputMethodService : InputMethodService() {
     private var panelMode = KeyboardPanelMode.QWERTY
     private var themeStyle = KeyboardThemeStyle.COBALT_GLASS
     private var sentenceMode = SentenceMode.NATURAL
+    private var autoTranslateEnabled = false
+
+    // v3 long-press SEND: keyboard shrinks to one side + options menu appears.
+    private var isKeyboardShrunk = false
+    private var showSendOptions = false
+    private var shrinkHandleView: TextView? = null
+    private var sendOptionsView: View? = null
 
     private var lastCommittedFixed: String? = null
     private var lastCommittedRaw: String? = null
@@ -104,8 +116,31 @@ class VoiceInputMethodService : InputMethodService() {
         suggestionsContainer = view.findViewById(R.id.kb_suggestions_container)
         panelContainer = view.findViewById(R.id.kb_panel_container)
 
+        // v3 long-press SEND: wrap the keyboard in a horizontal row so it can
+        // shrink to one side, with a › handle on the other side to expand back.
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        shrinkHandleView = TextView(this).apply {
+            text = "›"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#DB2777"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { triggerHaptic(); expandKeyboard() }
+            visibility = View.GONE
+        }
+        wrapper.addView(shrinkHandleView)
+        wrapper.addView(view)
+
         syncPreferencesAndRender()
-        return view
+        return wrapper
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -149,13 +184,23 @@ class VoiceInputMethodService : InputMethodService() {
             themeStyle = KeyboardThemeStyle.fromId(prefs.keyboardTheme)
             sentenceMode = SentenceMode.fromId(prefs.keyboardSentenceMode)
             hapticsEnabled = prefs.keyboardHapticsEnabled
+            autoTranslateEnabled = prefs.autoTranslateEnabled
             renderAll()
         }
     }
 
     private fun renderAll() {
         val root = rootView ?: return
-        root.setBackgroundColor(themeStyle.bgColor)
+        // v3 Pink Rose background is a vertical gradient (#f6c9cf → #f3bcc7);
+        // other themes use their flat background colour.
+        if (themeStyle == KeyboardThemeStyle.PINK_ROSE) {
+            root.background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#F6C9CF"), Color.parseColor("#F3BCC7"))
+            )
+        } else {
+            root.setBackgroundColor(themeStyle.bgColor)
+        }
         statusText?.setTextColor(themeStyle.mutedTextColor)
         if (!isPasswordField && !isListening) {
             statusText?.text = "EN • ${sentenceMode.shortLabel}"
@@ -163,6 +208,124 @@ class VoiceInputMethodService : InputMethodService() {
         renderToolbar()
         renderActivePanel()
         refreshSuggestions()
+        applyShrinkState()
+        renderSendOptionsRow()
+    }
+
+    /** v3 long-press SEND: narrow the keyboard to one side + show the › handle. */
+    private fun applyShrinkState() {
+        val view = rootView ?: return
+        val screenW = resources.displayMetrics.widthPixels
+        view.layoutParams = LinearLayout.LayoutParams(
+            if (isKeyboardShrunk) (screenW * 0.78).toInt()
+            else LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        shrinkHandleView?.visibility = if (isKeyboardShrunk) View.VISIBLE else View.GONE
+        view.requestLayout()
+    }
+
+    /** v3 long-press SEND: expand back to full width and hide the options menu. */
+    private fun expandKeyboard() {
+        isKeyboardShrunk = false
+        showSendOptions = false
+        renderAll()
+    }
+
+    /** v3 long-press SEND: the options menu appears ONLY here — never on the keyboard itself. */
+    private fun onSendLongPress() {
+        isKeyboardShrunk = true
+        showSendOptions = true
+        renderAll()
+    }
+
+    private fun renderSendOptionsRow() {
+        val root = rootView ?: return
+        sendOptionsView?.let { root.removeView(it) }
+        sendOptionsView = null
+        if (!showSendOptions) return
+        val density = resources.displayMetrics.density
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                KeyboardUiFactory.dp(density, 4f),
+                KeyboardUiFactory.dp(density, 2f),
+                KeyboardUiFactory.dp(density, 4f),
+                KeyboardUiFactory.dp(density, 6f)
+            )
+        }
+        val scroll = android.widget.HorizontalScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            isHorizontalScrollBarEnabled = false
+        }
+        val pills = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun addPill(label: String, active: Boolean = false, onClick: () -> Unit) {
+            pills.addView(
+                KeyboardUiFactory.createToolbarPill(
+                    context = this,
+                    theme = themeStyle,
+                    density = density,
+                    label = label,
+                    active = active
+                ) { triggerHaptic(); onClick() }
+            )
+        }
+        addPill("✕ Close") { expandKeyboard() }
+        addPill(if (autoTranslateEnabled) "Auto Translate: ON" else "Auto Translate: OFF", active = autoTranslateEnabled) {
+            autoTranslateEnabled = !autoTranslateEnabled
+            statusText?.text = if (autoTranslateEnabled) "Auto Translate ON" else "Auto Translate OFF"
+            imeScope.launch { VoicePilotPreferences(applicationContext).setAutoTranslateEnabled(autoTranslateEnabled) }
+            renderSendOptionsRow()
+        }
+        addPill(if (grammarFixEnabled) "Auto Grammar Fix: ON" else "Auto Grammar Fix: OFF", active = grammarFixEnabled) {
+            grammarFixEnabled = !grammarFixEnabled
+            statusText?.text = if (grammarFixEnabled) "Offline Grammar Fix ON" else "Grammar Fix OFF"
+            imeScope.launch { VoicePilotPreferences(applicationContext).setGrammarFixEnabled(grammarFixEnabled) }
+            renderSendOptionsRow()
+        }
+        addPill("Perfect English", active = sentenceMode == SentenceMode.PROFESSIONAL) {
+            sentenceMode = SentenceMode.PROFESSIONAL
+            statusText?.text = "Perfect English mode"
+            imeScope.launch { VoicePilotPreferences(applicationContext).setKeyboardSentenceMode(sentenceMode.id) }
+            renderToolbar()
+            renderSendOptionsRow()
+        }
+        addPill("GIF") {
+            showSendOptions = false
+            isKeyboardShrunk = false
+            panelMode = KeyboardPanelMode.EMOJI
+            renderAll()
+        }
+        addPill("Settings") {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+        addPill("Clipboard") {
+            showSendOptions = false
+            isKeyboardShrunk = false
+            panelMode = KeyboardPanelMode.CLIPBOARD
+            renderAll()
+        }
+        addPill("Voice") {
+            showSendOptions = false
+            isKeyboardShrunk = false
+            panelMode = KeyboardPanelMode.VOICE_STUDIO
+            renderAll()
+            startEnglishVoiceInput()
+        }
+        scroll.addView(pills)
+        row.addView(scroll)
+        // The options row sits above the keyboard panel, below the suggestion strip.
+        root.addView(row, 2)
+        sendOptionsView = row
     }
 
     private fun renderToolbar() {
@@ -398,12 +561,22 @@ class VoiceInputMethodService : InputMethodService() {
             )
         }
 
-        // Row 0: Crisp Number Row (1..0)
-        root.addView(buildCharRow(KeyboardLayouts.numberRow, density, heightDp = 36f, textSizeSp = 15f, uppercase = false))
-
+        // v3 FINAL keyboard: NO separate number row. The numbers live ON the
+        // letter keys (Q=1 … P=0, deep pink, top-right corner); long-press a
+        // letter key to type its number.
+        val numberCorners = mapOf(
+            "q" to "1", "w" to "2", "e" to "3", "r" to "4", "t" to "5",
+            "y" to "6", "u" to "7", "i" to "8", "o" to "9", "p" to "0"
+        )
         val isUpper = shiftState != ShiftState.OFF
-        // Row 1: Q..P
-        root.addView(buildCharRow(KeyboardLayouts.qwertyRow1, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper))
+        // Row 1: Q..P (with corner numbers)
+        root.addView(
+            buildCharRow(
+                KeyboardLayouts.qwertyRow1, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper,
+                cornerLabels = numberCorners,
+                onLongPressChar = { number -> triggerHaptic(); commitRaw(number) }
+            )
+        )
 
         // Row 2: A..L (centered with subtle side inset)
         val row2 = buildCharRow(KeyboardLayouts.qwertyRow2, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper)
@@ -620,7 +793,9 @@ class VoiceInputMethodService : InputMethodService() {
         density: Float,
         heightDp: Float,
         textSizeSp: Float,
-        uppercase: Boolean
+        uppercase: Boolean,
+        cornerLabels: Map<String, String>? = null,
+        onLongPressChar: ((String) -> Unit)? = null
     ): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         layoutParams = LinearLayout.LayoutParams(
@@ -629,17 +804,37 @@ class VoiceInputMethodService : InputMethodService() {
         ).apply { bottomMargin = KeyboardUiFactory.dp(density, 5f) }
         for (raw in chars) {
             val ch = if (uppercase) raw.uppercase() else raw
-            addView(
-                KeyboardUiFactory.createKeyButton(
-                    context = this@VoiceInputMethodService,
-                    theme = themeStyle,
-                    density = density,
-                    label = ch,
-                    weight = 1f,
-                    heightDp = heightDp,
-                    textSizeSp = textSizeSp
-                ) { typeCharacter(ch) }
-            )
+            if (cornerLabels != null) {
+                val corner = cornerLabels[raw]
+                addView(
+                    KeyboardUiFactory.createLetterKeyButton(
+                        context = this@VoiceInputMethodService,
+                        theme = themeStyle,
+                        density = density,
+                        label = ch,
+                        cornerLabel = corner,
+                        weight = 1f,
+                        heightDp = heightDp,
+                        textSizeSp = textSizeSp,
+                        onClick = { typeCharacter(ch) },
+                        onLongPress = if (corner != null && onLongPressChar != null) {
+                            { onLongPressChar(corner) }
+                        } else null
+                    )
+                )
+            } else {
+                addView(
+                    KeyboardUiFactory.createKeyButton(
+                        context = this@VoiceInputMethodService,
+                        theme = themeStyle,
+                        density = density,
+                        label = ch,
+                        weight = 1f,
+                        heightDp = heightDp,
+                        textSizeSp = textSizeSp
+                    ) { typeCharacter(ch) }
+                )
+            }
         }
     }
 
@@ -651,6 +846,7 @@ class VoiceInputMethodService : InputMethodService() {
     ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -670,23 +866,6 @@ class VoiceInputMethodService : InputMethodService() {
         }
         commaBtn.setOnLongClickListener { triggerHaptic(); switchKeyboard(); true }
         row.addView(commaBtn)
-
-        // Quick English Mic key
-        row.addView(
-            KeyboardUiFactory.createKeyButton(
-                this, themeStyle, density, "🎤", weight = 0.95f, heightDp = 46f,
-                isSpecial = !isListening, isAccent = isListening, textSizeSp = 16f
-            ) {
-                triggerHaptic()
-                if (!isPasswordField) {
-                    panelMode = KeyboardPanelMode.VOICE_STUDIO
-                    renderAll()
-                    startEnglishVoiceInput()
-                } else {
-                    statusText?.text = "Voice locked on password fields"
-                }
-            }
-        )
 
         // Spacebar with Cursor Trackpad (drag left/right to move cursor!)
         val spaceBtn = KeyboardUiFactory.createKeyButton(
@@ -728,23 +907,119 @@ class VoiceInputMethodService : InputMethodService() {
         }
         row.addView(spaceBtn)
 
-        // Period
-        row.addView(
-            KeyboardUiFactory.createKeyButton(this, themeStyle, density, ".", weight = 0.85f, heightDp = 46f, isSpecial = true, textSizeSp = 18f) {
-                triggerHaptic()
-                commitRaw(". ")
-                shiftState = ShiftState.ONCE
-                renderActivePanel()
-            }
-        )
+        // v3 FINAL: pink Voice button RIGHT of the space bar (54dp round,
+        // pink gradient, white mic + sparkles + "Voice"). The period key is
+        // gone from this row (it lives on the symbols panel) — the row is
+        // exactly: 123, comma, space, Voice, send.
+        row.addView(createPinkVoiceButton(density))
 
-        // Enter / Send / Search
-        row.addView(
-            KeyboardUiFactory.createKeyButton(this, themeStyle, density, resolveEnterLabel(), weight = 1.45f, heightDp = 46f, isAccent = true, textSizeSp = 13f) {
-                triggerHaptic(); handleEnterAction()
-            }
-        )
+        // Enter / Send / Search — LONG-PRESS shrinks the keyboard to one side
+        // and shows the options menu (Auto Translate, Grammar Fix, Perfect
+        // English, GIF, Settings, Clipboard, Voice).
+        val sendBtn = KeyboardUiFactory.createKeyButton(this, themeStyle, density, resolveEnterLabel(), weight = 1.45f, heightDp = 46f, isAccent = true, textSizeSp = 13f) {
+            triggerHaptic(); handleEnterAction()
+        }
+        sendBtn.setOnLongClickListener { triggerHaptic(); onSendLongPress(); true }
+        row.addView(sendBtn)
         return row
+    }
+
+    /**
+     * v3 FINAL pink voice button (54dp round): pink gradient, white mic,
+     * two tiny sparkles, "Voice" under the mic. Sits RIGHT of the space bar.
+     * Brighter gradient while listening.
+     */
+    private fun createPinkVoiceButton(density: Float): View {
+        val sizePx = KeyboardUiFactory.dp(density, 54f)
+        val gradient = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            if (isListening) {
+                intArrayOf(
+                    Color.parseColor("#FDE7F0"),
+                    Color.parseColor("#F9A8D4"),
+                    Color.parseColor("#F472B6"),
+                    Color.parseColor("#EC4899")
+                )
+            } else {
+                intArrayOf(
+                    Color.parseColor("#FBCFE8"),
+                    Color.parseColor("#F472B6"),
+                    Color.parseColor("#EC4899"),
+                    Color.parseColor("#DB2777")
+                )
+            }
+        ).apply { shape = GradientDrawable.OVAL }
+        val frame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                marginStart = KeyboardUiFactory.dp(density, 2.5f)
+                marginEnd = KeyboardUiFactory.dp(density, 2.5f)
+            }
+            background = gradient
+            isClickable = true
+            isFocusable = true
+            contentDescription = getString(R.string.tap_to_speak)
+            setOnClickListener {
+                triggerHaptic()
+                if (!isPasswordField) {
+                    panelMode = KeyboardPanelMode.VOICE_STUDIO
+                    renderAll()
+                    startEnglishVoiceInput()
+                } else {
+                    statusText?.text = "Voice locked on password fields"
+                }
+            }
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        content.addView(android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_mic_white)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                KeyboardUiFactory.dp(density, 18f),
+                KeyboardUiFactory.dp(density, 18f)
+            )
+        })
+        content.addView(TextView(this).apply {
+            text = "Voice"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        })
+        frame.addView(content)
+        frame.addView(TextView(this).apply {
+            text = "✦"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                topMargin = KeyboardUiFactory.dp(density, 5f)
+                leftMargin = KeyboardUiFactory.dp(density, 6f)
+            }
+        })
+        frame.addView(TextView(this).apply {
+            text = "✦"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 7f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = KeyboardUiFactory.dp(density, 8f)
+                rightMargin = KeyboardUiFactory.dp(density, 6f)
+            }
+        })
+        return frame
     }
 
     @SuppressLint("ClickableViewAccessibility")

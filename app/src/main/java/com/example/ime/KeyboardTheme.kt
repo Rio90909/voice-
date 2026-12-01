@@ -65,6 +65,28 @@ enum class KeyboardThemeStyle(
         mutedTextColor = Color.parseColor("#475569"),
         accentTextColor = Color.parseColor("#1D4ED8"),
         mintAccentColor = Color.parseColor("#059669")
+    ),
+    /**
+     * v3 FINAL keyboard (approved by Rio 2026-12-01) — rose gold / blush pink.
+     * White keys, dusty-rose letters (#8a4a52), deep-pink numbers on the letter
+     * keys (#db2777), pink send key. The background is a vertical gradient
+     * #f6c9cf → #f3bcc7 (applied by the service, see renderAll).
+     * Default theme for new installs (see VoicePilotPreferences).
+     */
+    PINK_ROSE(
+        id = "pink_rose",
+        displayName = "Pink Rose",
+        bgColor = Color.parseColor("#F6C9CF"),
+        toolbarBgColor = Color.parseColor("#F3BCC7"),
+        keyBgColor = Color.parseColor("#FFFFFF"),
+        keyBorderColor = Color.parseColor("#F3BCC7"),
+        specialKeyBgColor = Color.parseColor("#FDE7F0"),
+        accentBgColor = Color.parseColor("#DB2777"),
+        listeningBgColor = Color.parseColor("#EC4899"),
+        keyTextColor = Color.parseColor("#8A4A52"),
+        mutedTextColor = Color.parseColor("#B0707C"),
+        accentTextColor = Color.parseColor("#DB2777"),
+        mintAccentColor = Color.parseColor("#DB2777")
     );
 
     fun next(): KeyboardThemeStyle {
