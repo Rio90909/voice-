@@ -8,6 +8,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.accessibility.OverlayGuideMode
 import com.example.accessibility.ScreenButtonNode
 import com.example.accessibility.VoicePilotAccessibilityService
+import com.example.data.AgentTask
+import com.example.data.AgentTaskStatus
+import com.example.data.AgentTaskStore
 import com.example.data.VoicePilotPreferences
 import com.example.data.VoicePilotSettings
 import com.example.firebase.ByokProvider
@@ -23,12 +26,15 @@ import com.example.security.KeystoreCryptoManager
 import com.example.security.PendingConfirmation
 import com.example.security.SafetyLevel
 import com.example.security.SafetyRunner
+import com.example.service.AgentTaskNotifier
 import com.example.service.FloatingVoiceOverlayService
 import com.example.voice.AudiobookEngine
 import com.example.voice.CommandExecutionOutcome
 import com.example.voice.EnglishGrammarFixer
 import com.example.voice.GrammarFixResult
 import com.example.voice.HumDetectorEngine
+import com.example.voice.LiveMessage
+import com.example.voice.LiveVoiceSession
 import com.example.voice.HumGesture
 import com.example.voice.InAppScreenRegistry
 import com.example.voice.LoadedAudiobook
@@ -44,6 +50,7 @@ import com.example.voice.VoiceCommand
 import com.example.voice.VoiceCommandExecutor
 import com.example.voice.VoiceCommandParser
 import com.example.voice.VoiceVerificationResult
+import com.example.voice.WakeWordListener
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -66,8 +73,14 @@ enum class VoicePilotTab(val routeKey: String) {
     HUB("hub"),
     KEYBOARD_READER("keyboard"),
     MEMORY_VAULT("memory"),
-    VOICE_LOCK("owner")
+    VOICE_LOCK("owner"),
+    // v3 Phase 2 (#22/#23/#24): real sections for AI chat, translator, tasks.
+    AI_CHAT("chat"),
+    TRANSLATOR("translator"),
+    TASKS("tasks")
 }
+
+data class ChatMessage(val role: String, val text: String)
 
 enum class OrbFaceState(val label: String) {
     IDLE("Ready"),
@@ -114,6 +127,12 @@ data class VoicePilotUiState(
     val byokTestResults: Map<String, ProviderTestResult> = emptyMap(),
     val testingProviderId: String? = null,
     val doctorReport: String? = null,
+    // v3 Phase 2: AI chat history, translator result, agent tasks.
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val chatBusy: Boolean = false,
+    val translationResult: String = "",
+    val translationBusy: Boolean = false,
+    val agentTasks: List<AgentTask> = emptyList(),
     val cloudStatusError: String? = null,
     val windowBrightness: Float? = null
 )
@@ -185,6 +204,30 @@ class VoicePilotViewModel(
 
     private var activeDictationMode = false
     private var confirmationTickerJob: Job? = null
+
+    private val agentTaskStore = AgentTaskStore(appContext)
+
+    // v3 Phase 2 (#25–28): live voice loop. Persona comes from the cloud
+    // profile when it is loaded, otherwise a plain profile.
+    val liveSession: LiveVoiceSession by lazy {
+        LiveVoiceSession(
+            context = appContext,
+            aiBrain = aiBrain,
+            executor = VoiceCommandExecutor(appContext, preferences),
+            preferences = preferences,
+            scope = viewModelScope,
+            personaProvider = { persona.value }
+        )
+    }
+    val liveMessages: StateFlow<List<LiveMessage>> get() = liveSession.messages
+    val isLiveConversation: StateFlow<Boolean> get() = liveSession.isLive
+
+    private val wakeWordListener by lazy {
+        WakeWordListener(appContext, preferences, viewModelScope) {
+            // Wake word heard: start listening like a mic tap.
+            toggleVoiceListening(false)
+        }
+    }
 
     val executor = VoiceCommandExecutor(
         context = appContext,
@@ -456,6 +499,10 @@ class VoicePilotViewModel(
                     val src = _uiState.value.lastSourceNote.ifBlank { "That answer came from ${_uiState.value.lastModelUsed}." }
                     CommandExecutionOutcome(true, "Source", src)
                 }
+                is VoiceCommand.StartAgentTask -> {
+                    startAgentTask(parsed.instruction)
+                    CommandExecutionOutcome(true, "Task Started", "Working on: \"${parsed.instruction}\". I will tell you when it is done.")
+                }
                 is VoiceCommand.FamilyCheckIn -> {
                     cloudRepo.addMemory("Family check-in: I am okay.", category = "family_board", status = "active")
                     CommandExecutionOutcome(true, "Family Check-In", "Posted check-in to your Family Board.")
@@ -517,7 +564,7 @@ class VoicePilotViewModel(
                 )
                 recordOutcome(cleaned, aiOutcome)
                 if (settings.value.speakFeedbackEnabled && decision.reply.isNotBlank()) {
-                    executor.speakAloud(decision.reply)
+                    executor.speakReply(decision.reply)
                 }
                 return@launch
             }
@@ -839,10 +886,24 @@ class VoicePilotViewModel(
         _uiState.value = _uiState.value.copy(savedByokProviders = saved)
     }
 
+    // v3 Phase 2 fix #21: a saved key goes to the first free slot
+    // (up to 10 per provider) instead of overwriting the only key.
     fun saveByokKey(provider: ByokProvider, rawKey: String) {
-        KeystoreCryptoManager.saveProviderKey(appContext, provider.id, rawKey)
+        if (rawKey.isBlank()) {
+            KeystoreCryptoManager.saveProviderKey(appContext, provider.id, "")
+        } else {
+            KeystoreCryptoManager.addProviderKey(appContext, provider.id, rawKey)
+        }
         refreshSavedByokState()
     }
+
+    fun deleteByokKey(provider: ByokProvider, slot: Int) {
+        KeystoreCryptoManager.deleteProviderKeyAt(appContext, provider.id, slot)
+        refreshSavedByokState()
+    }
+
+    fun byokKeyCount(provider: ByokProvider): Int =
+        KeystoreCryptoManager.loadProviderKeys(appContext, provider.id).size
 
     fun testProviderConnection(provider: ByokProvider) {
         viewModelScope.launch {
@@ -980,6 +1041,165 @@ class VoicePilotViewModel(
     fun addQuickContact(name: String, phone: String) { viewModelScope.launch { preferences.addQuickContact(name, phone) } }
     fun deleteQuickContact(id: String) { viewModelScope.launch { preferences.deleteQuickContact(id) } }
 
+    // --- v3 Phase 2: AI Chat (#22) ---
+    fun sendChatMessage(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank() || _uiState.value.chatBusy) return
+        _uiState.value = _uiState.value.copy(
+            chatMessages = _uiState.value.chatMessages + ChatMessage("user", clean),
+            chatBusy = true
+        )
+        viewModelScope.launch {
+            val settings = preferences.getSnapshot()
+            val history = _uiState.value.chatMessages
+                .filter { it.role != "system" }
+                .map { it.role to it.text }
+            val reply = withContext(Dispatchers.Default) {
+                aiBrain.askChat(
+                    history = history,
+                    userMessage = clean,
+                    persona = persona.value,
+                    displayName = settings.userDisplayName,
+                    offlineOnly = settings.offlineOnlyMode
+                )
+            }
+            _uiState.value = _uiState.value.copy(
+                chatMessages = _uiState.value.chatMessages + ChatMessage("ai", reply),
+                chatBusy = false
+            )
+            if (settings.speakFeedbackEnabled) {
+                executor.speakReply(reply)
+            }
+        }
+    }
+
+    fun clearChat() {
+        _uiState.value = _uiState.value.copy(chatMessages = emptyList())
+    }
+
+    // --- v3 Phase 2: Translator (#23) ---
+    fun translateNow(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        _uiState.value = _uiState.value.copy(translationBusy = true, translationResult = "")
+        viewModelScope.launch {
+            val settings = preferences.getSnapshot()
+            val result = withContext(Dispatchers.Default) {
+                aiBrain.translateText(clean, settings.translateFrom, settings.translateTo)
+            }
+            _uiState.value = _uiState.value.copy(translationResult = result, translationBusy = false)
+            if (settings.speakFeedbackEnabled && result.isNotBlank()) {
+                executor.speakReply(result)
+            }
+        }
+    }
+
+    // --- v3 Phase 2: Agent tasks (#24) ---
+    fun startAgentTask(instruction: String) {
+        val clean = instruction.trim()
+        if (clean.isBlank()) return
+        val task = AgentTask(
+            id = System.currentTimeMillis().toString(),
+            instruction = clean,
+            status = AgentTaskStatus.RUNNING,
+            result = "",
+            createdAt = System.currentTimeMillis()
+        )
+        agentTaskStore.save(task)
+        refreshAgentTasks()
+        viewModelScope.launch {
+            val done = withContext(Dispatchers.Default) {
+                runAgentTask(clean)
+            }
+            agentTaskStore.save(task.copy(status = done.first, result = done.second, finishedAt = System.currentTimeMillis()))
+            refreshAgentTasks()
+            if (done.first == AgentTaskStatus.DONE) {
+                AgentTaskNotifier.notifyTaskDone(appContext, clean, done.second)
+            }
+        }
+    }
+
+    private suspend fun runAgentTask(instruction: String): Pair<AgentTaskStatus, String> {
+        return try {
+            // The agent only FINDS things — it never buys anything.
+            // It opens the search (Chrome, or Facebook for group searches)
+            // and asks the brain for a short summary of what to look for.
+            val isFacebook = instruction.contains("facebook", ignoreCase = true) ||
+                instruction.contains("group", ignoreCase = true)
+            val outcome = if (isFacebook) {
+                executor.execute(VoiceCommand.SearchFacebook(instruction), rawTranscript = instruction)
+            } else {
+                executor.execute(VoiceCommand.SearchChrome(instruction), rawTranscript = instruction)
+            }
+            val note = aiBrain.askAssistant(
+                userSpeech = "I am looking for: $instruction. In one short sentence, tell me what a good result looks like.",
+                persona = persona.value,
+                memories = memories.value,
+                screenButtons = emptyList(),
+                offlineOnly = settings.value.offlineOnlyMode
+            ).reply
+            AgentTaskStatus.DONE to
+                "Search opened (${if (isFacebook) "Facebook" else "Chrome"}): ${outcome.detail} $note Results are on your screen — check them, and buying is always your decision."
+        } catch (e: Exception) {
+            AgentTaskStatus.FAILED to "The task could not finish: ${e.localizedMessage ?: "unknown error"}. Try again when you are online."
+        }
+    }
+
+    fun refreshAgentTasks() {
+        _uiState.value = _uiState.value.copy(agentTasks = agentTaskStore.list())
+    }
+
+    fun deleteAgentTask(id: String) {
+        agentTaskStore.delete(id)
+        refreshAgentTasks()
+    }
+
+    // --- v3 Phase 2: Live voice loop (#25–28) ---
+    fun startLiveConversation() {
+        liveSession.start()
+    }
+
+    fun stopLiveConversation() {
+        liveSession.stop()
+    }
+
+    fun interruptLiveConversation() {
+        liveSession.interrupt()
+    }
+
+    fun sendLiveText(text: String) {
+        liveSession.sendText(text)
+    }
+
+    // --- v3 Phase 2: Wake word (#18) + AI voice / cloud mode (#15/#29) ---
+    fun setAiVoiceEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAiVoiceEnabled(enabled) }
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setWakeWordEnabled(enabled)
+            if (enabled) {
+                wakeWordListener.updatePhrase(preferences.getSnapshot().wakeWordPhrase)
+                wakeWordListener.start()
+            } else {
+                wakeWordListener.stop()
+            }
+        }
+    }
+
+    fun setCloudMode(mode: String) {
+        viewModelScope.launch { preferences.setCloudMode(mode) }
+    }
+
+    fun setUserDisplayName(name: String) {
+        viewModelScope.launch { preferences.setUserDisplayName(name) }
+    }
+
+    fun setTranslateLanguages(fromTag: String, toTag: String) {
+        viewModelScope.launch { preferences.setTranslateLanguages(fromTag, toTag) }
+    }
+
     override fun onCleared() {
         super.onCleared()
         confirmationTickerJob?.cancel()
@@ -987,6 +1207,8 @@ class VoicePilotViewModel(
         // floating orb service may still be using it (v3 fix #5).
         SharedSpeechRecognition.foregroundTranscriptConsumer = null
         SharedSpeechRecognition.foregroundSessionEndHandler = null
+        runCatching { liveSession.stop() }
+        runCatching { wakeWordListener.stop() }
         executor.shutdown()
     }
 }
