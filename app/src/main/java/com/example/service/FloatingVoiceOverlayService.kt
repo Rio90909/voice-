@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -34,6 +35,7 @@ import com.example.data.VoicePilotPreferences
 import com.example.security.PendingConfirmation
 import com.example.security.SafetyRunner
 import com.example.voice.OwnerVoiceProfileEngine
+import com.example.voice.SharedSpeechRecognition
 import com.example.voice.SpeechRecognitionController
 import com.example.voice.VoiceCommand
 import com.example.voice.VoiceCommandExecutor
@@ -47,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
@@ -98,6 +101,9 @@ class FloatingVoiceOverlayService : Service() {
     private var statusBody: TextView? = null
     private var isVerifyingOwner = false
     private var pendingConfirmation: PendingConfirmation? = null
+    private var pulseAnimator: ValueAnimator? = null
+    private var lastOrbListeningState: Boolean? = null
+    private var lastPillBody: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -106,8 +112,29 @@ class FloatingVoiceOverlayService : Service() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         preferences = VoicePilotPreferences(applicationContext)
         executor = VoiceCommandExecutor(applicationContext, preferences)
-        speechController = SpeechRecognitionController(applicationContext) { transcript ->
+        // v3 fix #5: ONE shared recognizer for the whole app — the orb and the app
+        // never fight for the mic any more. This service is the background consumer.
+        speechController = SharedSpeechRecognition.get(applicationContext)
+        SharedSpeechRecognition.backgroundTranscriptConsumer = { transcript ->
             handleSpokenCommand(transcript)
+        }
+        // v3 fix #5: 24/7 listening restarts after EVERY result AND every error,
+        // with a short pause — one missed word never kills listening.
+        SharedSpeechRecognition.backgroundSessionEndHandler = {
+            maybeContinueAlwaysListening()
+        }
+
+        // v3 fix #9: hide the floating orb while the VoicePilot app itself is open,
+        // so it never covers the app's own text. The app's own mic button is there.
+        serviceScope.launch {
+            SharedSpeechRecognition.isAppForeground.collect { foreground ->
+                if (foreground) {
+                    stopOrbPulse()
+                    overlayView?.visibility = View.GONE
+                } else {
+                    overlayView?.visibility = View.VISIBLE
+                }
+            }
         }
 
         serviceScope.launch {
@@ -122,15 +149,30 @@ class FloatingVoiceOverlayService : Service() {
 
         serviceScope.launch {
             speechController.state.collect { st ->
-                micButton?.setBackgroundResource(
-                    if (st.isListening || isVerifyingOwner) R.drawable.bg_keyboard_mic_listening
-                    else R.drawable.bg_keyboard_mic_idle
-                )
+                // Only touch the orb face when the listening state actually changed,
+                // never on every mic-level tick (v3 fix #3).
+                val listeningNow = st.isListening || isVerifyingOwner
+                if (lastOrbListeningState != listeningNow) {
+                    lastOrbListeningState = listeningNow
+                    micButton?.setBackgroundResource(
+                        if (listeningNow) R.drawable.bg_keyboard_mic_listening
+                        else R.drawable.bg_keyboard_mic_idle
+                    )
+                    if (listeningNow) startOrbPulse() else stopOrbPulse()
+                }
                 if (st.isListening) {
                     val body = st.partialText.ifBlank { getString(R.string.listening_now) }
-                    showPill("Listening (${st.activeLanguageLabel})", body, autoHideMs = 0L)
+                    // v3 fix #3: only rewrite the pill when the heard text
+                    // actually changes — never on every mic-level tick.
+                    if (body != lastPillBody) {
+                        lastPillBody = body
+                        showPill("Listening (${st.activeLanguageLabel})", body, autoHideMs = 0L)
+                    }
                 } else if (st.lastError != null) {
-                    showPill("VoicePilot", st.lastError, autoHideMs = 2800L)
+                    if (st.lastError != lastPillBody) {
+                        lastPillBody = st.lastError
+                        showPill("VoicePilot", st.lastError, autoHideMs = 2800L)
+                    }
                 }
             }
         }
@@ -151,7 +193,11 @@ class FloatingVoiceOverlayService : Service() {
         super.onDestroy()
         _isRunning.value = false
         hidePillRunnable?.let { mainHandler.removeCallbacks(it) }
-        speechController.destroy()
+        stopOrbPulse()
+        // Unregister from the shared recognizer — never destroy it here, the app
+        // ViewModel may still be using it (v3 fix #5).
+        SharedSpeechRecognition.backgroundTranscriptConsumer = null
+        SharedSpeechRecognition.backgroundSessionEndHandler = null
         executor.shutdown()
         detachOverlay()
         serviceScope.cancel()
@@ -328,11 +374,14 @@ class FloatingVoiceOverlayService : Service() {
                     SafetyRunner.disarmMoneyGate()
                     showPill("Cancelled", "Action cancelled.", autoHideMs = 2600L)
                 }
-                maybeContinueAlwaysListening()
+                // 24/7 restart after this result happens in
+                // backgroundSessionEndHandler (v3 fix #5), not here.
                 return@launch
             }
 
-            val outcome = executor.execute(parsed, rawTranscript = transcript)
+            val outcome = withContext(Dispatchers.Default) {
+                executor.execute(parsed, rawTranscript = transcript)
+            }
             if (outcome.pendingConfirmation != null) {
                 pendingConfirmation = outcome.pendingConfirmation
                 showPill(outcome.title, outcome.detail, autoHideMs = 60_000L)
@@ -344,19 +393,46 @@ class FloatingVoiceOverlayService : Service() {
                 }
             } else {
                 showPill(outcome.title, outcome.detail, autoHideMs = 3400L)
-                maybeContinueAlwaysListening()
             }
+            // Note: 24/7 restart after this result happens in
+            // backgroundSessionEndHandler (v3 fix #5), not here.
         }
     }
 
     private suspend fun maybeContinueAlwaysListening() {
+        // Never restart while waiting for a Yes/No confirmation — that flow
+        // re-listens by itself after 1.2 seconds.
+        if (pendingConfirmation != null) return
         val settings = preferences.getSnapshot()
         if (settings.alwaysListeningEnabled && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value) {
-            delay(1400L)
-            if (!speechController.state.value.isListening && _isRunning.value) {
+            delay(1000L)
+            if (!speechController.state.value.isListening && _isRunning.value && pendingConfirmation == null) {
                 speechController.startListening(settings.speechLanguageTag)
             }
         }
+    }
+
+    /** v3 Pink Mic listening glow: gentle scale pulse while listening. */
+    private fun startOrbPulse() {
+        val button = micButton ?: return
+        if (pulseAnimator?.isRunning == true) return
+        pulseAnimator = ValueAnimator.ofFloat(1f, 1.08f, 1f).apply {
+            duration = 1100L
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { anim ->
+                val scale = anim.animatedValue as Float
+                button.scaleX = scale
+                button.scaleY = scale
+            }
+            start()
+        }
+    }
+
+    private fun stopOrbPulse() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        micButton?.scaleX = 1f
+        micButton?.scaleY = 1f
     }
 
     private fun showPill(title: String, body: String, autoHideMs: Long) {
