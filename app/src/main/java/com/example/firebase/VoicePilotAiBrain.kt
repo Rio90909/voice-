@@ -41,6 +41,21 @@ enum class ByokProvider(
         chatEndpoint = "",
         defaultModel = "gemini-3.8-flash"
     ),
+    /**
+     * v3 fix #10 — Gemini direct key (BYOK). Rio pastes his own FREE Gemini API
+     * key in the app (Safety & Keys); it is encrypted in the Android Keystore
+     * and NEVER in code. Gemini's own REST API uses the `x-goog-api-key`
+     * header, NOT Bearer auth, so it has its own call + test path below.
+     * First in the BYOK fallback order — a direct key is the most reliable
+     * free route when Firebase AI Logic / App Check is unhappy.
+     */
+    GEMINI_DIRECT(
+        id = "gemini_direct",
+        displayName = "Gemini (Direct Key — Free)",
+        testEndpoint = "https://generativelanguage.googleapis.com/v1beta/models",
+        chatEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        defaultModel = "gemini-2.5-flash"
+    ),
     OPENAI(
         id = "openai",
         displayName = "OpenAI (GPT)",
@@ -324,6 +339,29 @@ class VoicePilotAiBrain(private val context: Context) {
             return@withContext ProviderTestResult(false, "No encrypted key saved for ${provider.displayName}.", 0L)
         }
 
+        // v3 fix #10: Gemini's own API authenticates with the x-goog-api-key
+        // header, not Bearer. A Bearer test against Google always fails.
+        if (provider == ByokProvider.GEMINI_DIRECT) {
+            return@withContext try {
+                val req = Request.Builder()
+                    .url(provider.testEndpoint)
+                    .header("x-goog-api-key", apiKey)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val ms = System.currentTimeMillis() - start
+                    if (resp.isSuccessful) {
+                        ProviderTestResult(true, "${provider.displayName} connected (${ms} ms).", ms)
+                    } else {
+                        ProviderTestResult(false, "${provider.displayName} rejected key (HTTP ${resp.code}).", ms)
+                    }
+                }
+            } catch (e: Exception) {
+                val ms = System.currentTimeMillis() - start
+                ProviderTestResult(false, "Connection failed: ${e.localizedMessage ?: "network error"}", ms)
+            }
+        }
+
         return@withContext try {
             val req = Request.Builder()
                 .url(provider.testEndpoint)
@@ -345,12 +383,17 @@ class VoicePilotAiBrain(private val context: Context) {
     }
 
     private suspend fun tryByokOrOfflineFallback(userSpeech: String, reason: String): AiBrainDecision {
-        // Check OpenAI / OpenRouter / Groq / HuggingFace user keys in order
-        val byokOrder = listOf(ByokProvider.GROQ, ByokProvider.OPENROUTER, ByokProvider.OPENAI, ByokProvider.HUGGINGFACE)
+        // v3 fix #10: Gemini direct key FIRST (most reliable free route), then
+        // Groq / OpenRouter / OpenAI / Hugging Face user keys in order.
+        val byokOrder = listOf(ByokProvider.GEMINI_DIRECT, ByokProvider.GROQ, ByokProvider.OPENROUTER, ByokProvider.OPENAI, ByokProvider.HUGGINGFACE)
         for (provider in byokOrder) {
             val key = KeystoreCryptoManager.loadProviderKey(context, provider.id)
             if (!key.isNullOrBlank()) {
-                val reply = callOpenAiCompatibleByok(provider, key, userSpeech)
+                val reply = if (provider == ByokProvider.GEMINI_DIRECT) {
+                    callGeminiDirectByok(key, userSpeech)
+                } else {
+                    callOpenAiCompatibleByok(provider, key, userSpeech)
+                }
                 if (!reply.isNullOrBlank()) {
                     return AiBrainDecision(
                         reply = reply,
@@ -372,6 +415,61 @@ class VoicePilotAiBrain(private val context: Context) {
             offlineFallback = true
         )
     }
+
+    /**
+     * v3 fix #10 — Gemini direct REST call (BYOK). Uses the `x-goog-api-key`
+     * header and the Gemini generateContent format (contents/parts), NOT the
+     * OpenAI-compatible chat format. Key comes from the encrypted Keystore
+     * only — never from code. Returns the reply text, or null on any failure
+     * so the caller can try the next provider, then the offline brain.
+     */
+    private suspend fun callGeminiDirectByok(apiKey: String, userSpeech: String): String? =
+        withContext(Dispatchers.IO) {
+            try {
+                val bodyJson = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().apply {
+                            put(
+                                JSONObject().apply {
+                                    put(
+                                        "parts",
+                                        JSONArray().apply {
+                                            put(JSONObject().put("text", "Reply in under 35 words. Direct and clear.\n\n$userSpeech"))
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    )
+                    put(
+                        "generationConfig",
+                        JSONObject().apply { put("maxOutputTokens", 90) }
+                    )
+                }
+                val request = Request.Builder()
+                    .url(ByokProvider.GEMINI_DIRECT.chatEndpoint)
+                    .header("x-goog-api-key", apiKey)
+                    .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                httpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext null
+                    val raw = resp.body?.string().orEmpty()
+                    JSONObject(raw)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Gemini direct BYOK call failed", e)
+                null
+            }
+        }
 
     private suspend fun callOpenAiCompatibleByok(
         provider: ByokProvider,
