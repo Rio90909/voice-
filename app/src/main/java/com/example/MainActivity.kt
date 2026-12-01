@@ -283,6 +283,18 @@ private fun VoicePilotAuthenticatedApp(
             FloatingVoiceOverlayService.stop(context)
         }
     }
+    // v3 fix #37 — Voice Typing Mic switch. Turning it on starts the same
+    // overlay service in mic-only mode (tiny mic, dictation only); turning
+    // it off swaps the floating view back to the full orb while the service
+    // keeps running. Needs the same draw-over-apps permission as the orb.
+    val toggleVoiceTypingMic: (Boolean) -> Unit = { enable ->
+        viewModel.setVoiceTypingMicEnabled(enable)
+        if (enable) {
+            if (Settings.canDrawOverlays(context)) FloatingVoiceOverlayService.start(context) else openOverlaySettings()
+        } else {
+            FloatingVoiceOverlayService.refreshMode(context)
+        }
+    }
 
     val startVoiceCommandWithPermission: () -> Unit = {
         if (uiState.permissions.micGranted) viewModel.toggleVoiceListening(false)
@@ -398,6 +410,7 @@ private fun VoicePilotAuthenticatedApp(
                                     onOpenOverlaySettings = openOverlaySettings,
                                     onOpenWriteSettings = openWriteSettings,
                                     onToggleFloatingOverlay = toggleFloatingOverlay,
+                                    onToggleVoiceTypingMic = toggleVoiceTypingMic,
                                     onToggleAlwaysListening = viewModel::setAlwaysListeningEnabled,
                                     onToggleTalkBack = viewModel::setSpeakFeedbackEnabled,
                                     onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
