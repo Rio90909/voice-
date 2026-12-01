@@ -48,6 +48,14 @@ data class VoicePilotSettings(
     val offlineOnlyMode: Boolean = false,
     val speechLanguageTag: String = "en-US",
     val speechRate: Float = 1.0f,
+    // v3 Phase 2 (#15/#18/#23/#29): AI voice, wake word, cloud/moon mode, translator.
+    val aiVoiceEnabled: Boolean = true,
+    val wakeWordEnabled: Boolean = false,
+    val wakeWordPhrase: String = "hey voicepilot",
+    val cloudMode: String = "auto",
+    val userDisplayName: String = "Rio",
+    val translateFrom: String = "ur-PK",
+    val translateTo: String = "en-US",
     val reminders: List<ReminderItem> = emptyList(),
     val quickContacts: List<QuickContact> = emptyList()
 ) {
@@ -75,6 +83,13 @@ class VoicePilotPreferences(private val context: Context) {
         val OFFLINE_ONLY_MODE = booleanPreferencesKey("offline_only_mode")
         val SPEECH_LANGUAGE_TAG = stringPreferencesKey("speech_language_tag")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
+        val AI_VOICE_ENABLED = booleanPreferencesKey("ai_voice_enabled")
+        val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val WAKE_WORD_PHRASE = stringPreferencesKey("wake_word_phrase")
+        val CLOUD_MODE = stringPreferencesKey("cloud_mode")
+        val USER_DISPLAY_NAME = stringPreferencesKey("user_display_name")
+        val TRANSLATE_FROM = stringPreferencesKey("translate_from")
+        val TRANSLATE_TO = stringPreferencesKey("translate_to")
         val REMINDERS = stringPreferencesKey("reminders_serialized")
         val QUICK_CONTACTS = stringPreferencesKey("quick_contacts_serialized")
     }
@@ -98,6 +113,13 @@ class VoicePilotPreferences(private val context: Context) {
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY_MODE] ?: false,
             speechLanguageTag = prefs[Keys.SPEECH_LANGUAGE_TAG] ?: "en-US",
             speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
+            aiVoiceEnabled = prefs[Keys.AI_VOICE_ENABLED] ?: true,
+            wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
+            wakeWordPhrase = prefs[Keys.WAKE_WORD_PHRASE] ?: "hey voicepilot",
+            cloudMode = prefs[Keys.CLOUD_MODE] ?: "auto",
+            userDisplayName = prefs[Keys.USER_DISPLAY_NAME] ?: "Rio",
+            translateFrom = prefs[Keys.TRANSLATE_FROM] ?: "ur-PK",
+            translateTo = prefs[Keys.TRANSLATE_TO] ?: "en-US",
             reminders = decodeReminders(prefs[Keys.REMINDERS].orEmpty()),
             quickContacts = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
         )
@@ -173,6 +195,34 @@ class VoicePilotPreferences(private val context: Context) {
 
     suspend fun setAutoTranslateEnabled(enabled: Boolean) {
         context.voicePilotDataStore.edit { prefs -> prefs[Keys.AUTO_TRANSLATE] = enabled }
+    }
+
+    suspend fun setAiVoiceEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.AI_VOICE_ENABLED] = enabled }
+    }
+
+    suspend fun setWakeWordEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.WAKE_WORD_ENABLED] = enabled }
+    }
+
+    suspend fun setWakeWordPhrase(phrase: String) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.WAKE_WORD_PHRASE] = phrase.trim().lowercase().ifBlank { "hey voicepilot" } }
+    }
+
+    suspend fun setCloudMode(mode: String) {
+        val clean = mode.lowercase().takeIf { it in setOf("auto", "cloud", "moon") } ?: "auto"
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.CLOUD_MODE] = clean }
+    }
+
+    suspend fun setUserDisplayName(name: String) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.USER_DISPLAY_NAME] = name.trim().take(40).ifBlank { "Rio" } }
+    }
+
+    suspend fun setTranslateLanguages(fromTag: String, toTag: String) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.TRANSLATE_FROM] = fromTag
+            prefs[Keys.TRANSLATE_TO] = toTag
+        }
     }
 
     suspend fun setSpeechRate(rate: Float) {
