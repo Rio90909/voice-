@@ -1,8 +1,13 @@
 package com.example.service
 
+import android.app.assist.AssistContent
+import android.app.assist.AssistStructure
+import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
+import android.service.voice.VoiceInteractionSessionService
 import com.example.MainActivity
 
 /**
@@ -15,40 +20,42 @@ import com.example.MainActivity
  * Android only lets the USER choose the default assistant — no app can
  * set itself. So this service only registers VoicePilot as a choice;
  * Rio picks it himself in Settings.
+ *
+ * API note: the session is created by VoiceInteractionSessionService,
+ * not by VoiceInteractionService — onNewSession lives on the session
+ * service. The assist callback is onHandleAssist(Bundle, AssistStructure,
+ * AssistContent); there is no onHandleAssistData on VoiceInteractionSession.
  */
 class VoiceAssistantService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
     }
+}
 
-    override fun onNewSession(bundle: android.os.Bundle?): VoiceInteractionSession {
+class VoiceAssistantSessionService : VoiceInteractionSessionService() {
+    override fun onNewSession(args: Bundle?): VoiceInteractionSession {
         return VoiceAssistantSession(this)
     }
 }
 
 class VoiceAssistantSession(
-    private val service: VoiceInteractionService
-) : VoiceInteractionSession(service) {
-
-    override fun onHandleAssistData(data: android.os.Bundle?) {
-        super.onHandleAssistData(data)
-        openVoicePilot()
-    }
+    context: Context
+) : VoiceInteractionSession(context) {
 
     override fun onHandleAssist(
-        data: android.os.Bundle?,
-        structuredData: android.os.Bundle?,
-        content: android.content.ContentProviderClient?
+        data: Bundle?,
+        structure: AssistStructure?,
+        content: AssistContent?
     ) {
-        super.onHandleAssist(data, structuredData, content)
+        super.onHandleAssist(data, structure, content)
         openVoicePilot()
     }
 
     private fun openVoicePilot() {
-        val intent = Intent(service, MainActivity::class.java).apply {
+        val intent = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
-        service.startActivity(intent)
+        context.startActivity(intent)
         finish()
     }
 }
