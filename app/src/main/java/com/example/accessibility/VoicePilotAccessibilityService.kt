@@ -3,6 +3,7 @@ package com.example.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -89,7 +90,9 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         instance = this
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         _isConnected.value = true
-        refreshScreenNodes()
+        // v3 Phase 3 fix #32: the first screen read walks the whole node
+        // tree — do it off the main thread, not in onServiceConnected.
+        serviceScope.launch { refreshScreenNodes() }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -107,9 +110,20 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         // v3 fix #2: most events (scrolls, text changes) do NOT need a screen
         // rebuild — that was the scroll-lag freeze. Only window/content changes
         // and taps rebuild, debounced, on a background thread.
+        // v3 Phase 3 fix #36: while numbers/grid are showing, content-changed
+        // events (which fire constantly while a page scrolls) must NOT rebuild
+        // the button list or redraw the overlay — that rebuild-redraw loop is
+        // what made the overlays stutter. Only a new window or a tap rebuilds.
+        val guideOn = _guideMode.value != OverlayGuideMode.NONE
         when (event?.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                val now = System.currentTimeMillis()
+                if (now - lastWindowEventAtMs < 120L) return
+                lastWindowEventAtMs = now
+                scheduleRefresh()
+            }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                if (guideOn) return
                 val now = System.currentTimeMillis()
                 if (now - lastWindowEventAtMs < 120L) return
                 lastWindowEventAtMs = now
@@ -373,25 +387,168 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         return if (ok) true to "Typed \"$text\"." else false to "That box would not take text."
     }
 
+    // v3 fix #37 — floating mic-only voice typing (Wispr Flow style): APPEND
+    // spoken words to the focused box instead of replacing it. ACTION_SET_TEXT
+    // always replaces the whole field, so dictation reads the current text
+    // first and rewrites field = old text + spoken text. Same mechanism the
+    // orb's "type" command already uses (typeIntoFocused above) — this one
+    // just appends, so every dictated phrase lands after the last word.
+    // Refuses password fields and banking apps, like performFocusedTextEdit.
+    fun appendIntoFocused(text: String): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active screen."
+        if (SafetyRunner.isBankingPackage(root.packageName?.toString())) {
+            return false to "Blocked. Banking app is protected."
+        }
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: return false to "Tap a text box first, then speak."
+        if (focused.isPassword) return false to "Blocked on password fields."
+        val spoken = text.trim()
+        if (spoken.isEmpty()) return false to "Nothing heard."
+        val current = focused.text?.toString().orEmpty()
+        val combined = when {
+            current.isEmpty() -> spoken
+            current.endsWith(' ') || current.endsWith('\n') -> current + spoken
+            else -> "$current $spoken"
+        }
+        val args = android.os.Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+        }
+        val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return if (ok) true to "Typed." else false to "That box would not take text."
+    }
+
+    /**
+     * v3 Phase 3 fix #35 — ROOT CAUSE of "go down does nothing":
+     * the old code took the FIRST scrollable node in tree order and called
+     * ACTION_SCROLL_FORWARD on it. In most apps that first node is NOT the
+     * main feed — it is a horizontal carousel / tab strip, or Chrome's
+     * WebView, which reports isScrollable and returns TRUE from the action
+     * while the page visibly never moves. Because it returned true, the
+     * swipe-gesture fallback never ran. "Go left" and "go back" worked
+     * because they never touch node actions — they use dispatchGesture /
+     * global actions directly.
+     *
+     * New order, every step verified by whether the visible text actually
+     * changed: (1) a real swipe gesture first (what Voice Access does, and
+     * what already works for left/right); (2) if the page did not move,
+     * ACTION_SCROLL_FORWARD/BACKWARD on EVERY scrollable node, biggest
+     * vertical scroller first; (3) a second swipe at a different x, in case
+     * a centre carousel swallowed the first one. Runs on the caller's
+     * background thread (executor runs on Dispatchers.Default), never Main.
+     */
     fun scrollScreen(forward: Boolean): Boolean {
         val root = rootInActiveWindow ?: return false
         if (SafetyRunner.isBankingPackage(root.packageName?.toString())) return false
 
-        val scrollable = findScrollableNode(root)
-        if (scrollable != null) {
-            val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            if (scrollable.performAction(action)) return true
+        val before = visibleTextFingerprint()
+        if (swipeVertical(forward, xFraction = 0.5f) && screenMoved(before)) return true
+        if (screenMoved(before)) return true
+
+        val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        for (node in findScrollableNodes(root)) {
+            runCatching { node.performAction(action) }
+            Thread.sleep(260L)
+            if (screenMoved(before)) return true
         }
 
+        if (swipeVertical(forward, xFraction = 0.25f) && screenMoved(before)) return true
+        return screenMoved(before)
+    }
+
+    /** Scrolls to the top by repeating "up" until the screen stops moving. */
+    fun scrollToTop(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (SafetyRunner.isBankingPackage(root.packageName?.toString())) return false
+        var movedAtLeastOnce = false
+        repeat(8) {
+            val before = visibleTextFingerprint()
+            if (!scrollScreen(forward = false)) return movedAtLeastOnce
+            if (!screenMoved(before)) return movedAtLeastOnce
+            movedAtLeastOnce = true
+        }
+        return movedAtLeastOnce
+    }
+
+    private fun swipeVertical(forward: Boolean, xFraction: Float): Boolean {
         val metrics = resources.displayMetrics
-        val cx = metrics.widthPixels / 2f
-        val startY = if (forward) metrics.heightPixels * 0.72f else metrics.heightPixels * 0.28f
-        val endY = if (forward) metrics.heightPixels * 0.28f else metrics.heightPixels * 0.72f
+        val cx = metrics.widthPixels * xFraction
+        val startY = if (forward) metrics.heightPixels * 0.75f else metrics.heightPixels * 0.25f
+        val endY = if (forward) metrics.heightPixels * 0.25f else metrics.heightPixels * 0.75f
         val path = Path().apply { moveTo(cx, startY); lineTo(cx, endY) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 280L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 380L))
             .build()
         return dispatchGesture(gesture, null, null)
+    }
+
+    /** Hash of the first visible texts on screen — used to tell if a scroll moved anything. */
+    private fun visibleTextFingerprint(): Int {
+        val root = rootInActiveWindow ?: return 0
+        val sb = StringBuilder()
+        collectVisibleTexts(root, sb, 0)
+        return sb.toString().hashCode()
+    }
+
+    private fun collectVisibleTexts(node: AccessibilityNodeInfo, sb: StringBuilder, depth: Int) {
+        if (sb.length > 4000 || depth > 8 || !node.isVisibleToUser) return
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { sb.append(it).append('|') }
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectVisibleTexts(it, sb, depth + 1) }
+        }
+    }
+
+    private fun screenMoved(beforeFingerprint: Int): Boolean {
+        Thread.sleep(320L)
+        return visibleTextFingerprint() != beforeFingerprint
+    }
+
+    /** The next editable text box after `focused`, in screen order, if any. */
+    private fun findNextEditableField(
+        root: AccessibilityNodeInfo,
+        focused: AccessibilityNodeInfo
+    ): AccessibilityNodeInfo? {
+        val fields = mutableListOf<AccessibilityNodeInfo>()
+        collectEditableFields(root, fields)
+        val focusedBounds = Rect()
+        focused.getBoundsInScreen(focusedBounds)
+        return fields.firstOrNull { node ->
+            if (node == focused) return@firstOrNull false
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            r.top > focusedBounds.top || (r.top == focusedBounds.top && r.left > focusedBounds.left)
+        }
+    }
+
+    private fun collectEditableFields(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
+        if (node.isEditable && node.isVisibleToUser && !node.isPassword) out.add(node)
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectEditableFields(it, out) }
+        }
+    }
+
+    /** All scrollable nodes, biggest vertical scroller first (feeds/lists/WebView before carousels). */
+    private fun findScrollableNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val found = mutableListOf<AccessibilityNodeInfo>()
+        collectScrollableNodes(root, found)
+        return found.sortedWith(
+            compareByDescending<AccessibilityNodeInfo> { node ->
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                r.width() * r.height()
+            }.thenByDescending { node ->
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.height() >= r.width()) 1 else 0
+            }
+        )
+    }
+
+    private fun collectScrollableNodes(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
+        if (node.isScrollable) out.add(node)
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectScrollableNodes(it, out) }
+        }
     }
 
     fun swipeHorizontal(swipeLeft: Boolean): Boolean {
@@ -438,6 +595,35 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         if (focused.isPassword) return false to "Blocked on password fields."
 
         return when (actionKind) {
+            // v3 Phase 3 fix #34 — voice editing in any app: delete the last
+            // word / all text by rewriting the focused box, and jump to the
+            // next editable box by voice.
+            "delete_word" -> {
+                val text = focused.text?.toString().orEmpty()
+                val trimmed = text.trimEnd()
+                if (trimmed.isEmpty()) return false to "Nothing to delete."
+                val lastSpace = trimmed.lastIndexOfAny(charArrayOf(' ', '\n'))
+                val kept = if (lastSpace >= 0) trimmed.substring(0, lastSpace) else ""
+                val args = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, kept)
+                }
+                val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                ok to if (ok) "Deleted last word." else "Could not delete here."
+            }
+            "delete_all" -> {
+                val args = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                }
+                val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                ok to if (ok) "Cleared text." else "Could not clear here."
+            }
+            "next_field" -> {
+                val next = findNextEditableField(root, focused)
+                if (next == null) return false to "No next box on this screen."
+                val ok = next.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
+                    next.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                ok to if (ok) "Moved to the next box." else "Could not move to the next box."
+            }
             "select_all" -> {
                 val len = focused.text?.length ?: 0
                 val args = android.os.Bundle().apply {
@@ -529,15 +715,6 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun findScrollableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        if (node.isScrollable) return node
-        for (i in 0 until node.childCount) {
-            val found = node.getChild(i)?.let { findScrollableNode(it) }
-            if (found != null) return found
-        }
-        return null
-    }
-
     private fun attachOrUpdateOverlay(mode: OverlayGuideMode, buttons: List<ScreenButtonNode>, gridRegion: RectF?) {
         // WindowManager addView must run on the main thread; command execution
         // now runs on Dispatchers.Default (v3 fix #1).
@@ -572,6 +749,49 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         private var buttons: List<ScreenButtonNode> = emptyList()
         private var gridRegion: RectF? = null
 
+        // v3 Phase 3 fix #36: draw the badges/grid ONCE into a cached bitmap
+        // when the content changes, and just blit that bitmap in onDraw.
+        // Before, every screen event triggered a full redraw (dozens of
+        // round-rects + text draws per frame) — that is the stutter.
+        private var cachedBitmap: Bitmap? = null
+        private var cachedKey: Int = 0
+        private var lastInvalidatedAtMs: Long = 0L
+
+        private fun contentKey(): Int {
+            var h = mode.hashCode()
+            h = 31 * h + buttons.hashCode()
+            h = 31 * h + (gridRegion?.hashCode() ?: 0)
+            h = 31 * h + width
+            h = 31 * h + height
+            return h
+        }
+
+        private fun rebuildCacheIfNeeded() {
+            val key = contentKey()
+            if (key == cachedKey && cachedBitmap != null) return
+            cachedKey = key
+            cachedBitmap?.recycle()
+            cachedBitmap = null
+            if (mode == OverlayGuideMode.NONE || width <= 0 || height <= 0) return
+            runCatching {
+                val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                drawOverlay(Canvas(bmp))
+                cachedBitmap = bmp
+            }
+        }
+
+        /** Throttled redraw: at most one invalidate per ~150 ms, and never for identical content. */
+        private fun requestOverlayRedraw() {
+            val now = System.currentTimeMillis()
+            if (now - lastInvalidatedAtMs < 150L) {
+                postDelayed({ requestOverlayRedraw() }, 160L)
+                return
+            }
+            lastInvalidatedAtMs = now
+            cachedKey = 0
+            postInvalidate()
+        }
+
         private val scrimPaint = Paint().apply {
             color = Color.parseColor("#40070D1D")
             style = Paint.Style.FILL
@@ -604,19 +824,29 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         }
 
         fun setMode(newMode: OverlayGuideMode, newButtons: List<ScreenButtonNode>, region: RectF?) {
+            if (mode == newMode && buttons == newButtons && gridRegion == region) return
             mode = newMode
             buttons = newButtons
             gridRegion = region
-            postInvalidate()
+            requestOverlayRedraw()
         }
 
         fun updateNumbers(newButtons: List<ScreenButtonNode>) {
+            // Identical button list = no redraw at all (the old code redrew
+            // on every screen event even when nothing had changed).
+            if (buttons == newButtons) return
             buttons = newButtons
-            postInvalidate()
+            requestOverlayRedraw()
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            rebuildCacheIfNeeded()
+            cachedBitmap?.let { canvas.drawBitmap(it, 0f, 0f, null); return }
+            drawOverlay(canvas)
+        }
+
+        private fun drawOverlay(canvas: Canvas) {
             when (mode) {
                 OverlayGuideMode.NUMBERS -> {
                     for (btn in buttons) {
