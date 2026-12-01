@@ -13,6 +13,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- v3 Phase 2: answer/end calls by voice (#19), take a photo by voice (#19) -->
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <!-- Targeted queries so VoicePilot can resolve speech engines & launch common apps by voice without QUERY_ALL_PACKAGES -->
@@ -94,6 +98,18 @@
             <meta-data
                 android:name="android.view.im"
                 android:resource="@xml/method" />
+        </service>
+
+        <!-- v3 Phase 2 fix #20: VoicePilot as the default assistant app.
+             Android offers it in Settings -> Default apps -> Digital
+             assistant app; Rio picks it himself there. -->
+        <service
+            android:name=".service.VoiceAssistantService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
         </service>
 
         <!-- Floating Microphone Trigger Overlay Service -->
