@@ -5,9 +5,10 @@
     <string name="accessibility_service_label">VoicePilot Voice Control</string>
     <string name="accessibility_service_desc">Lets VoicePilot show button numbers and grids, tap visible labels, scroll, and read screens aloud hands-free while automatically pausing on banking apps and password fields.</string>
 
-    <string name="nav_home">Setup</string>
-    <string name="nav_hub">Control</string>
-    <string name="nav_keyboard">Keyboard</string>
+    <!-- v3 fix #8: short nav labels so nothing clips on a narrow phone. -->
+    <string name="nav_home">Home</string>
+    <string name="nav_hub">Voice</string>
+    <string name="nav_keyboard">Keys</string>
     <string name="nav_memory">Memory</string>
     <string name="nav_owner">Safety</string>
 
