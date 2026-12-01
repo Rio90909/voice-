@@ -110,6 +110,19 @@
             <intent-filter>
                 <action android:name="android.service.voice.VoiceInteractionService" />
             </intent-filter>
+            <meta-data
+                android:name="android.service.voice"
+                android:resource="@xml/voice_interaction_service" />
+        </service>
+
+        <!-- Session service for the default assistant (creates VoiceAssistantSession). -->
+        <service
+            android:name=".service.VoiceAssistantSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionSessionService" />
+            </intent-filter>
         </service>
 
         <!-- Floating Microphone Trigger Overlay Service -->
