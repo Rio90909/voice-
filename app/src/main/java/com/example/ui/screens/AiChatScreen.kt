@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -25,7 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
@@ -44,6 +46,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -117,6 +120,20 @@ fun AiChatScreen(
     var modelMenuOpen by remember { mutableStateOf(false) }
     var previewHtml by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+
+    // v4.2 (#73) — when a new message arrives, scroll to it so the newest
+    // words are never hidden below the fold. Only jumps when Rio just sent
+    // something, or when he was already reading at the bottom.
+    val totalChatCount = chatMessages.size + liveMessages.size
+    LaunchedEffect(totalChatCount) {
+        if (totalChatCount == 0) return@LaunchedEffect
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        val lastIsUser = chatMessages.lastOrNull()?.role == "user" ||
+            liveMessages.lastOrNull()?.role == "user"
+        if (lastIsUser || lastVisible >= totalChatCount - 2) {
+            runCatching { listState.scrollToItem((totalChatCount - 1).coerceAtLeast(0)) }
+        }
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -152,57 +169,32 @@ fun AiChatScreen(
         }
     }
 
+    // v4.2 (#73) — imePadding: when the keyboard opens, the whole page
+    // moves up so the typing box and the newest words stay visible
+    // instead of hiding under the keyboard.
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(PinkRoseBackground)
             .padding(16.dp)
+            .imePadding()
     ) {
-        // v3 Final v4.0 — clean header: pink avatar + title, no clutter.
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .background(PinkRosePrimary, shape = CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Mic,
-                    contentDescription = null,
-                    tint = androidx.compose.ui.graphics.Color.White,
-                    modifier = Modifier.size(26.dp)
-                )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column {
-                Text("AI Chat", fontSize = 24.sp, color = PinkRoseText, fontWeight = FontWeight.Bold)
-                Text(
-                    "Talk with the AI — it remembers what you said.",
-                    fontSize = 14.sp,
-                    color = PinkRoseTextMuted
-                )
-            }
-        }
-        if (!hasGeminiKey) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                "Your Gemini key is not saved — add it in Settings for the Gemini voice and pictures.",
-                fontSize = 13.sp,
-                color = PinkRoseTextMuted
-            )
-        }
-        Spacer(modifier = Modifier.height(10.dp))
-        // v3 Phase 4 fix #56 — model picker + voice-replies switch.
+        // v4.2 (#74) — Gemini-style top, like the Gemini app: the MODEL
+        // first, plain text ("3.5-flash"), voice on the right. Then a
+        // compact header, then ALL the tools in ONE row (Live, Clear,
+        // Memory, Translate, Tasks) instead of three crowded rows.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(
+            TextButton(
                 onClick = { modelMenuOpen = true },
                 modifier = Modifier.weight(1f)
             ) {
                 Text(
-                    "Model: ${aiModel.removePrefix("gemini-")}",
+                    "✦ ${aiModel.removePrefix("gemini-")} ▾",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    fontSize = 13.sp
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = PinkRoseText
                 )
             }
             DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
@@ -216,54 +208,83 @@ fun AiChatScreen(
                     )
                 }
             }
-            OutlinedButton(
-                onClick = { onChatVoiceToggle(!chatVoiceEnabled) },
-                modifier = Modifier.weight(1f)
-            ) {
+            TextButton(onClick = { onChatVoiceToggle(!chatVoiceEnabled) }) {
                 Text(
                     if (chatVoiceEnabled) "Voice: On" else "Voice: Off",
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    fontSize = 13.sp
+                    fontSize = 13.sp,
+                    color = PinkRoseTextMuted
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(PinkRosePrimary, shape = CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Mic,
+                    contentDescription = null,
+                    tint = androidx.compose.ui.graphics.Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Text("AI Chat", fontSize = 20.sp, color = PinkRoseText, fontWeight = FontWeight.Bold)
+        }
+        if (!hasGeminiKey) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                "Your Gemini key is not saved — add it in Settings for the Gemini voice and pictures.",
+                fontSize = 13.sp,
+                color = PinkRoseTextMuted
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Button(
                 onClick = { if (isLive) onStopLive() else onStartLive() },
                 colors = ButtonDefaults.buttonColors(containerColor = PinkRosePrimary),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
             ) {
-                Icon(
-                    imageVector = if (isLive) Icons.Filled.Stop else Icons.Filled.Mic,
-                    contentDescription = null
-                )
-                Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    if (isLive) "Stop live talk" else "Start live talk",
+                    if (isLive) "Stop" else "Live",
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 12.sp
                 )
             }
             OutlinedButton(
                 onClick = onClearChat,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
             ) {
-                Text("Clear chat", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("Clear", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
-        }
-        // v3 Phase 4 fix #49 — Memory, Translator and Tasks live in here.
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onOpenMemory, modifier = Modifier.weight(1f)) {
-                Text("Memory", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            OutlinedButton(
+                onClick = onOpenMemory,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+            ) {
+                Text("Memory", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
-            OutlinedButton(onClick = onOpenTranslator, modifier = Modifier.weight(1f)) {
-                Text("Translator", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            OutlinedButton(
+                onClick = onOpenTranslator,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+            ) {
+                Text("Translate", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
-            OutlinedButton(onClick = onOpenTasks, modifier = Modifier.weight(1f)) {
-                Text("Tasks", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+            OutlinedButton(
+                onClick = onOpenTasks,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+            ) {
+                Text("Tasks", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
             }
         }
         if (isLive) {
@@ -400,7 +421,7 @@ fun AiChatScreen(
                 modifier = Modifier.weight(1f)
             )
             IconButton(onClick = { picturePicker.launch("image/*") }) {
-                Icon(imageVector = Icons.Filled.Image, contentDescription = "Send a picture", tint = PinkRosePrimary)
+                Icon(imageVector = Icons.Filled.Add, contentDescription = "Add a picture", tint = PinkRosePrimary)
             }
             IconButton(onClick = {
                 if (draft.isNotBlank()) {

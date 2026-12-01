@@ -124,13 +124,10 @@ class FloatingVoiceOverlayService : Service() {
     // Last saved mic-only position (-1 = never placed yet, use the default).
     private var micOnlyPosX = -1
     private var micOnlyPosY = -1
-    // v3 Final v4.0 — the voice access button is a SEPARATE floating
-    // button from the voice-typing mic: its own view, its own place, its
-    // own job (pause/resume voice access). The two never share one slot.
-    private var vaView: View? = null
-    private var vaButton: ImageButton? = null
-    private var vaPosX = -1
-    private var vaPosY = -1
+    // v4.2 (#72) — ONE floating button that does everything (Rio's pick):
+    // the voice access button is GONE. The single mic button does it all —
+    // tap to talk/type, long-press to pause/resume voice access. The old
+    // voiceAccessBtnX/Y prefs are unused now (kept, harmless).
     private var voiceAccessPaused = false
     private var alwaysListeningOn = false
     private var pendingConfirmation: PendingConfirmation? = null
@@ -168,10 +165,8 @@ class FloatingVoiceOverlayService : Service() {
                 if (foreground) {
                     stopOrbPulse()
                     overlayView?.visibility = View.GONE
-                    vaView?.visibility = View.GONE
                 } else {
                     overlayView?.visibility = View.VISIBLE
-                    vaView?.visibility = View.VISIBLE
                 }
             }
         }
@@ -212,7 +207,7 @@ class FloatingVoiceOverlayService : Service() {
                         if (listeningNow) R.drawable.bg_keyboard_mic_listening
                         else R.drawable.bg_keyboard_mic_idle
                     )
-                    updateVaButtonVisual(listeningNow)
+                    updateMicPausedVisual()
                     if (listeningNow) startOrbPulse() else stopOrbPulse()
                 }
                 // v3 fix #37: mic-only mode shows NO pill at all — the pulsing
@@ -249,7 +244,7 @@ class FloatingVoiceOverlayService : Service() {
         startForegroundSafely()
         // v3 fix #37: the mic-only switch is read (again) before attaching,
         // so a mode change swaps the floating view without a restart.
-        // ACTION_REFRESH_MODE re-attaches the other view; a plain start
+        // ACTION_REFRESH_MODE re-attaches the button; a plain start
         // re-attaches only if nothing is showing yet.
         val forceReattach = intent?.action == ACTION_REFRESH_MODE
         serviceScope.launch {
@@ -257,8 +252,6 @@ class FloatingVoiceOverlayService : Service() {
             micOnlyMode = snapshot.voiceTypingMicEnabled
             micOnlyPosX = snapshot.voiceTypingMicX
             micOnlyPosY = snapshot.voiceTypingMicY
-            vaPosX = snapshot.voiceAccessBtnX
-            vaPosY = snapshot.voiceAccessBtnY
             alwaysListeningOn = snapshot.alwaysListeningEnabled
             if (forceReattach) {
                 detachOverlay()
@@ -344,128 +337,10 @@ class FloatingVoiceOverlayService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayIfNeeded() {
-        // v3 Final v4.0 — TWO separate floating buttons, never one shared
-        // slot: the tiny voice-typing mic (fix #37) and the voice access
-        // button. Each has its own view, its own place, its own job, so
-        // they can never sit on top of each other or fight for the mic.
-        if (micOnlyMode) attachMicOnlyIfNeeded()
-        if (alwaysListeningOn) attachVoiceAccessIfNeeded()
-    }
-
-    /**
-     * v3 Final v4.0 — the voice access button: a small white circle with a
-     * pink ring and a pink mic (different from the solid pink typing mic,
-     * on purpose). It shows while Always-Listening is on. Tap pauses
-     * voice access, tap again resumes it. Drag it anywhere — its place is
-     * saved separately from the mic's place.
-     */
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachVoiceAccessIfNeeded() {
-        if (vaView != null) return
-        val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_mic, null)
-        vaButton = view.findViewById(R.id.floating_mic_button)
-        vaButton?.contentDescription = "Voice access — tap to pause or resume"
-        updateVaButtonVisual(speechController.state.value.isListening)
-
-        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        // Default: right edge, a little ABOVE the mic's default spot, so
-        // the two buttons never overlap on first use.
-        val metrics = resources.displayMetrics
-        val defaultX = metrics.widthPixels - (72 * metrics.density).toInt()
-        val defaultY = (metrics.heightPixels * 0.62f).toInt() - (110 * metrics.density).toInt()
-        val startPosX = vaPosX.takeIf { it >= 0 } ?: defaultX
-        val startPosY = vaPosY.takeIf { it >= 0 } ?: defaultY
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            layoutType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = startPosX
-            y = startPosY
-        }
-
-        var startX = 0
-        var startY = 0
-        var touchStartX = 0f
-        var touchStartY = 0f
-        var moved = false
-
-        vaButton?.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = params.x; startY = params.y
-                    touchStartX = event.rawX; touchStartY = event.rawY
-                    moved = false; true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - touchStartX).toInt()
-                    val dy = (event.rawY - touchStartY).toInt()
-                    if (abs(dx) > 14 || abs(dy) > 14) {
-                        moved = true
-                        params.x = startX + dx; params.y = startY + dy
-                        windowManager.updateViewLayout(view, params)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (moved) {
-                        val finalX = params.x
-                        val finalY = params.y
-                        serviceScope.launch {
-                            preferences.setVoiceAccessBtnPosition(finalX, finalY)
-                        }
-                    } else {
-                        onVoiceAccessTapped()
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-        vaView = view
-        windowManager.addView(view, params)
-    }
-
-    private fun updateVaButtonVisual(listening: Boolean) {
-        val btn = vaButton ?: return
-        if (voiceAccessPaused) {
-            btn.setBackgroundResource(R.drawable.bg_voice_access_idle)
-            btn.setColorFilter(Color.parseColor("#9CA3AF"))
-        } else if (listening) {
-            btn.setBackgroundResource(R.drawable.bg_voice_access_listening)
-            btn.clearColorFilter()
-        } else {
-            btn.setBackgroundResource(R.drawable.bg_voice_access_idle)
-            btn.setColorFilter(Color.parseColor("#DB2777"))
-        }
-    }
-
-    private fun onVoiceAccessTapped() {
-        if (VoicePilotAccessibilityService.bankingPaused.value) {
-            Toast.makeText(this, "VoicePilot is paused on banking apps.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (voiceAccessPaused) {
-            voiceAccessPaused = false
-            Toast.makeText(this, "Voice access on — listening.", Toast.LENGTH_SHORT).show()
-            updateVaButtonVisual(speechController.state.value.isListening)
-            serviceScope.launch { maybeContinueAlwaysListening() }
-        } else {
-            voiceAccessPaused = true
-            speechController.stopListening()
-            updateVaButtonVisual(false)
-            Toast.makeText(this, "Voice access paused.", Toast.LENGTH_SHORT).show()
-        }
+        // v4.2 (#72) — ONE floating button, never two: the single mic shows
+        // whenever there is a reason for it — voice-typing mode on, or
+        // always-listening on. Tap talks/types, long-press pauses/resumes.
+        if (micOnlyMode || alwaysListeningOn) attachOneButtonIfNeeded()
     }
 
     /**
@@ -474,12 +349,15 @@ class FloatingVoiceOverlayService : Service() {
      * menu. Draggable anywhere — the position is saved in preferences and
      * restored next time. Tap toggles dictation (see onFloatingMicTapped).
      * The mic's pulse while listening is the only listening state shown.
+     * v4.2 (#72) — this is now THE one button: it also takes a long-press
+     * to pause/resume voice access (the removed second button's job).
      */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachMicOnlyIfNeeded() {
+    private fun attachOneButtonIfNeeded() {
         if (overlayView != null) return
         val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_mic, null)
         micButton = view.findViewById(R.id.floating_mic_button)
+        micButton?.contentDescription = "VoicePilot — tap to talk, long-press to pause listening"
         statusPill = null
         statusTitle = null
         statusBody = null
@@ -516,13 +394,14 @@ class FloatingVoiceOverlayService : Service() {
         var touchStartX = 0f
         var touchStartY = 0f
         var moved = false
+        var downMs = 0L
 
         micButton?.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = params.x; startY = params.y
                     touchStartX = event.rawX; touchStartY = event.rawY
-                    moved = false; true
+                    moved = false; downMs = System.currentTimeMillis(); true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchStartX).toInt()
@@ -542,6 +421,10 @@ class FloatingVoiceOverlayService : Service() {
                         serviceScope.launch {
                             preferences.setVoiceTypingMicPosition(finalX, finalY)
                         }
+                    } else if (System.currentTimeMillis() - downMs >= 500L) {
+                        // v4.2 (#72) — long-press the ONE button = pause/resume
+                        // voice access (the old second button's job).
+                        onVoiceAccessLongPress()
                     } else {
                         onFloatingMicTapped()
                     }
@@ -557,9 +440,40 @@ class FloatingVoiceOverlayService : Service() {
     private fun detachOverlay() {
         overlayView?.let { runCatching { windowManager.removeView(it) } }
         overlayView = null
-        vaView?.let { runCatching { windowManager.removeView(it) } }
-        vaView = null
-        vaButton = null
+        micButton = null
+    }
+
+    // v4.2 (#72) — long-press the ONE button pauses/resumes voice access
+    // (the job the removed second button used to do). Tap still talks.
+    private fun onVoiceAccessLongPress() {
+        if (VoicePilotAccessibilityService.bankingPaused.value) {
+            Toast.makeText(this, "VoicePilot is paused on banking apps.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (voiceAccessPaused) {
+            voiceAccessPaused = false
+            Toast.makeText(this, "Voice access on — listening.", Toast.LENGTH_SHORT).show()
+            updateMicPausedVisual()
+            serviceScope.launch { maybeContinueAlwaysListening() }
+        } else {
+            voiceAccessPaused = true
+            micOnlyDictating = false
+            speechController.stopListening()
+            updateMicPausedVisual()
+            Toast.makeText(this, "Voice access paused. Long-press the button to turn it back on.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // v4.2 (#72) — the ONE button shows the paused state (grey mic) so Rio
+    // can see at a glance that voice access is off.
+    private fun updateMicPausedVisual() {
+        val btn = micButton ?: return
+        if (voiceAccessPaused) {
+            btn.setBackgroundResource(R.drawable.bg_keyboard_mic_idle)
+            btn.setColorFilter(Color.parseColor("#9CA3AF"))
+        } else {
+            btn.clearColorFilter()
+        }
     }
 
     private fun onFloatingMicTapped() {

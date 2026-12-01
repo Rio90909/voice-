@@ -414,7 +414,7 @@ fun SetupHomeScreen(
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                     QuickToggleRow(
                         title = "Floating Mic",
-                        subtitle = "Pink mic floats over any app.",
+                        subtitle = "The one button — floats over any app. Tap to talk, long-press to pause listening.",
                         checked = isFloatingRunning,
                         tag = "floating_overlay_switch",
                         onCheckedChange = { on ->
@@ -428,7 +428,7 @@ fun SetupHomeScreen(
                     // with whatever keyboard Rio is already using.
                     QuickToggleRow(
                         title = "Voice Typing Mic",
-                        subtitle = "Tiny floating mic. Tap, speak, it types anywhere.",
+                        subtitle = "Typing mode: what you say is typed into the app you are in.",
                         checked = settings.voiceTypingMicEnabled,
                         tag = "voice_typing_mic_switch",
                         onCheckedChange = { on ->
