@@ -56,6 +56,11 @@ data class VoicePilotSettings(
     val userDisplayName: String = "Rio",
     val translateFrom: String = "ur-PK",
     val translateTo: String = "en-US",
+    // v3 Phase 3 (#37): tiny floating mic ONLY for voice typing (Wispr Flow style).
+    // Separate switch from the full floating orb; position is remembered.
+    val voiceTypingMicEnabled: Boolean = false,
+    val voiceTypingMicX: Int = -1,
+    val voiceTypingMicY: Int = -1,
     val reminders: List<ReminderItem> = emptyList(),
     val quickContacts: List<QuickContact> = emptyList()
 ) {
@@ -90,6 +95,9 @@ class VoicePilotPreferences(private val context: Context) {
         val USER_DISPLAY_NAME = stringPreferencesKey("user_display_name")
         val TRANSLATE_FROM = stringPreferencesKey("translate_from")
         val TRANSLATE_TO = stringPreferencesKey("translate_to")
+        val VOICE_TYPING_MIC_ENABLED = booleanPreferencesKey("voice_typing_mic_enabled")
+        val VOICE_TYPING_MIC_X = intPreferencesKey("voice_typing_mic_x")
+        val VOICE_TYPING_MIC_Y = intPreferencesKey("voice_typing_mic_y")
         val REMINDERS = stringPreferencesKey("reminders_serialized")
         val QUICK_CONTACTS = stringPreferencesKey("quick_contacts_serialized")
     }
@@ -120,6 +128,9 @@ class VoicePilotPreferences(private val context: Context) {
             userDisplayName = prefs[Keys.USER_DISPLAY_NAME] ?: "Rio",
             translateFrom = prefs[Keys.TRANSLATE_FROM] ?: "ur-PK",
             translateTo = prefs[Keys.TRANSLATE_TO] ?: "en-US",
+            voiceTypingMicEnabled = prefs[Keys.VOICE_TYPING_MIC_ENABLED] ?: false,
+            voiceTypingMicX = prefs[Keys.VOICE_TYPING_MIC_X] ?: -1,
+            voiceTypingMicY = prefs[Keys.VOICE_TYPING_MIC_Y] ?: -1,
             reminders = decodeReminders(prefs[Keys.REMINDERS].orEmpty()),
             quickContacts = decodeContacts(prefs[Keys.QUICK_CONTACTS].orEmpty())
         )
@@ -195,6 +206,18 @@ class VoicePilotPreferences(private val context: Context) {
 
     suspend fun setAutoTranslateEnabled(enabled: Boolean) {
         context.voicePilotDataStore.edit { prefs -> prefs[Keys.AUTO_TRANSLATE] = enabled }
+    }
+
+    // v3 fix #37 — floating mic-only voice typing switch + remembered position.
+    suspend fun setVoiceTypingMicEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.VOICE_TYPING_MIC_ENABLED] = enabled }
+    }
+
+    suspend fun setVoiceTypingMicPosition(x: Int, y: Int) {
+        context.voicePilotDataStore.edit { prefs ->
+            prefs[Keys.VOICE_TYPING_MIC_X] = x
+            prefs[Keys.VOICE_TYPING_MIC_Y] = y
+        }
     }
 
     suspend fun setAiVoiceEnabled(enabled: Boolean) {
