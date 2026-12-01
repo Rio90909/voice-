@@ -140,6 +140,20 @@ object VoiceCommandCatalog {
             )
         ),
         CommandCategory(
+            title = "Calls, Photos & Agent Tasks",
+            subtitle = "Hands-free calls and photos, and jobs the AI does in the background",
+            commands = listOf(
+                "answer the call" to "Answer a ringing call by voice",
+                "end the call" to "Hang up the active call",
+                "take a photo" to "Open the camera, then say tap to take the photo",
+                "open website chess.com" to "Open any website by name, hands-free",
+                "type hello in the search box" to "Type into the focused box in Chrome or any app",
+                "find me a watch on Facebook groups" to "Start an agent task — it reports back when done",
+                "open AI chat" to "Open the AI chat section",
+                "open translator" to "Open the Translator section"
+            )
+        ),
+        CommandCategory(
             title = "English Voice Keyboard & Editing",
             subtitle = "100% offline grammar fix, Sentence Modes, and global editing",
             commands = listOf(

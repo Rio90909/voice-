@@ -2,6 +2,8 @@ package com.example.voice
 
 import android.content.Context
 import android.content.Intent
+import android.provider.MediaStore
+import android.telecom.TelecomManager
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -14,6 +16,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
 import com.example.accessibility.VoicePilotAccessibilityService
+import com.example.firebase.GeminiVoice
 import com.example.data.VoicePilotPreferences
 import com.example.security.PendingConfirmation
 import com.example.security.SafetyLevel
@@ -46,6 +49,7 @@ class VoiceCommandExecutor(
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+    private val geminiVoice by lazy { GeminiVoice(context) }
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSpeech: String? = null
@@ -275,6 +279,18 @@ class VoiceCommandExecutor(
             is VoiceCommand.ReadScreen -> handleReadScreen(a11y, command.bookOnly)
             is VoiceCommand.ExplainScreen -> handleExplainScreen(a11y)
             is VoiceCommand.StopReading -> handleStopReading()
+            is VoiceCommand.AnswerCall -> handleAnswerCall()
+            is VoiceCommand.EndCall -> handleEndCall()
+            is VoiceCommand.TakePhoto -> handleTakePhoto()
+            is VoiceCommand.OpenWebsite -> handleOpenWebsite(command.target)
+            is VoiceCommand.TypeText -> handleTypeText(a11y, command.text)
+            is VoiceCommand.StartAgentTask -> CommandExecutionOutcome(
+                success = true,
+                title = "Task Started",
+                detail = "Working on: \"${command.instruction}\". I will tell you when it is done.",
+                spokenFeedback = "Working on it. I will tell you when it is done.",
+                needsAiFallback = false
+            )
             is VoiceCommand.SendWhatsApp -> prepareWhatsAppConfirmation(settings, command.recipient, command.message)
             is VoiceCommand.SearchChrome -> handleSearchChrome(command.query)
             is VoiceCommand.SearchFacebook -> handleSearchFacebook(command.query)
@@ -361,7 +377,22 @@ class VoiceCommandExecutor(
         }
     }
 
+    // v3 Phase 2 fix #15: speak a reply in the Gemini AI voice when it is
+    // on and a key is saved; otherwise fall back to the phone voice.
+    // Returns true when anything was spoken.
+    suspend fun speakReply(text: String): Boolean {
+        val settings = preferences.getSnapshot()
+        if (!settings.speakFeedbackEnabled || text.isBlank()) return false
+        if (settings.aiVoiceEnabled) {
+            val spokeAi = runCatching { geminiVoice.speak(text) }.getOrDefault(false)
+            if (spokeAi) return true
+        }
+        speakAloud(text)
+        return true
+    }
+
     fun stopSpeaking() {
+        geminiVoice.stop()
         tts?.stop()
         _isSpeaking.value = false
         _spokenWordRange.value = null
@@ -374,6 +405,7 @@ class VoiceCommandExecutor(
     }
 
     fun shutdown() {
+        geminiVoice.stop()
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -959,6 +991,78 @@ class VoiceCommandExecutor(
             it.name.equals(recipient, ignoreCase = true) ||
                 it.name.lowercase().contains(recipient.lowercase())
         }
+
+    // v3 Phase 2 fix #19: answer / end a call by voice. Needs the
+    // ANSWER_PHONE_CALLS permission; Android only lets the default dialer
+    // or an app with that permission answer — if it is refused, Rio hears
+    // why instead of silence.
+    private fun handleAnswerCall(): CommandExecutionOutcome {
+        return try {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            telecom.acceptRingingCall()
+            CommandExecutionOutcome(true, "Call Answered", "Answered the call.", "Answered.")
+        } catch (e: SecurityException) {
+            CommandExecutionOutcome(false, "Call Permission Needed", "Allow Phone permission for VoicePilot to answer calls.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "No Incoming Call", "There is no call ringing right now.")
+        }
+    }
+
+    private fun handleEndCall(): CommandExecutionOutcome {
+        return try {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            telecom.endCall()
+            CommandExecutionOutcome(true, "Call Ended", "Ended the call.", "Call ended.")
+        } catch (e: SecurityException) {
+            CommandExecutionOutcome(false, "Call Permission Needed", "Allow Phone permission for VoicePilot to end calls.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "No Active Call", "There is no call to end right now.")
+        }
+    }
+
+    // v3 Phase 2 fix #19: take a photo by voice — open the camera and
+    // the system shutter screen. Android does not let any app press the
+    // shutter in another camera app, so Rio taps the shutter once there
+    // (or says "tap" — VoicePilot taps the shutter button by its label).
+    private fun handleTakePhoto(): CommandExecutionOutcome {
+        return try {
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+                CommandExecutionOutcome(true, "Camera Open", "Camera is open — say \"tap\" to take the photo.", "Camera open. Say tap to take the photo.")
+            } else {
+                CommandExecutionOutcome(false, "No Camera", "No camera app found on this phone.")
+            }
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Camera Unavailable", "Could not open the camera.")
+        }
+    }
+
+    // v3 Phase 2 fix #17: open a website by name, hands-free.
+    private fun handleOpenWebsite(target: String): CommandExecutionOutcome {
+        val clean = target.trim().lowercase()
+        val url = when {
+            clean.startsWith("http://") || clean.startsWith("https://") -> clean
+            clean.contains(".") -> "https://$clean"
+            else -> "https://www.google.com/search?q=${URLEncoder.encode(clean, "UTF-8")}"
+        }
+        return try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            CommandExecutionOutcome(true, "Opened Website", "Opened $clean.", "Opened $clean.")
+        } catch (_: Exception) {
+            CommandExecutionOutcome(false, "Website Unavailable", "Could not open $clean.")
+        }
+    }
+
+    private fun handleTypeText(a11y: VoicePilotAccessibilityService?, text: String): CommandExecutionOutcome {
+        if (a11y == null) {
+            return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to type in other apps.")
+        }
+        val (ok, msg) = a11y.typeIntoFocused(text)
+        return CommandExecutionOutcome(ok, if (ok) "Typed" else "Could Not Type", msg, msg)
+    }
 
     private fun handleSearchChrome(query: String): CommandExecutionOutcome {
         val encoded = URLEncoder.encode(query, "UTF-8")

@@ -71,6 +71,14 @@ sealed class VoiceCommand {
     data class SetDrivingMode(val enabled: Boolean) : VoiceCommand()
     data object FamilyCheckIn : VoiceCommand()
     data class NavigateTab(val tabKey: String) : VoiceCommand()
+    // v3 Phase 2 (#19/#24/#17): answer/end calls, take a photo, open a
+    // website by name, type into the focused box, start an agent task.
+    data object AnswerCall : VoiceCommand()
+    data object EndCall : VoiceCommand()
+    data object TakePhoto : VoiceCommand()
+    data class OpenWebsite(val target: String) : VoiceCommand()
+    data class TypeText(val text: String) : VoiceCommand()
+    data class StartAgentTask(val instruction: String) : VoiceCommand()
     data class DirectMatchOrUnknown(val rawText: String) : VoiceCommand()
 }
 
@@ -434,6 +442,30 @@ object VoiceCommandParser {
         val remMatch = Regex("^(?:set\\s+(?:a\\s+)?reminder(?:\\s+to|\\s+for)?|remind\\s+me\\s+to|set\\s+(?:an\\s+)?alarm(?:\\s+for)?)\\s+(.+)", RegexOption.IGNORE_CASE).find(lower)
         if (remMatch != null) {
             return parseReminderDetails(remMatch.groupValues[1].trim())
+        }
+
+        // 18b. v3 Phase 2: calls, photo, website, typing, agent tasks.
+        if (lower.contains("answer") && (lower.contains("call") || lower.contains("phone"))) {
+            return VoiceCommand.AnswerCall
+        }
+        if ((lower.contains("end call") || lower.contains("hang up") || lower.contains("cut the call") || lower.contains("call khatam"))) {
+            return VoiceCommand.EndCall
+        }
+        if (lower.contains("take a photo") || lower.contains("take photo") || lower.contains("take a picture") || lower.contains("photo lo") || lower.contains("tasveer lo")) {
+            return VoiceCommand.TakePhoto
+        }
+        val websiteMatch = Regex("^(?:open|go to|go to the)\\s+(?:website\\s+)?([a-z0-9-]+(?:\\.[a-z]{2,})+)(?:\\s.*)?$", RegexOption.IGNORE_CASE).find(cleaned)
+        if (websiteMatch != null) {
+            return VoiceCommand.OpenWebsite(websiteMatch.groupValues[1].trim())
+        }
+        val typeMatch = Regex("^type\\s+(?:in\\s+(?:the\\s+)?(?:search\\s+box|box|field)\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+        if (typeMatch != null && typeMatch.groupValues[1].trim().length >= 2) {
+            return VoiceCommand.TypeText(typeMatch.groupValues[1].trim())
+        }
+        val agentMatch = Regex("^(?:find me|find|search all|search)\\s+(.+?)\\s+(?:on|in)\\s+facebook\\s+groups?$", RegexOption.IGNORE_CASE).find(cleaned)
+            ?: Regex("^find me\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+        if (agentMatch != null) {
+            return VoiceCommand.StartAgentTask(agentMatch.groupValues[1].trim())
         }
 
         // 19. Internal tab shortcuts
