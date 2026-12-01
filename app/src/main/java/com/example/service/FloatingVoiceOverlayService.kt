@@ -64,6 +64,9 @@ class FloatingVoiceOverlayService : Service() {
     companion object {
         const val ACTION_START = "com.example.action.START_FLOATING_VOICE"
         const val ACTION_STOP = "com.example.action.STOP_FLOATING_VOICE"
+        // v3 fix #37: re-read the mic-only switch and swap the floating view
+        // (full orb <-> tiny dictation mic) without restarting the service.
+        const val ACTION_REFRESH_MODE = "com.example.action.REFRESH_FLOATING_MODE"
         private const val CHANNEL_ID = "voicepilot_floating_channel"
         private const val NOTIF_ID = 4102
 
@@ -83,6 +86,10 @@ class FloatingVoiceOverlayService : Service() {
         fun stop(context: Context) {
             context.startService(Intent(context, FloatingVoiceOverlayService::class.java).apply { action = ACTION_STOP })
         }
+
+        fun refreshMode(context: Context) {
+            context.startService(Intent(context, FloatingVoiceOverlayService::class.java).apply { action = ACTION_REFRESH_MODE })
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -100,10 +107,21 @@ class FloatingVoiceOverlayService : Service() {
     private var statusTitle: TextView? = null
     private var statusBody: TextView? = null
     private var isVerifyingOwner = false
+    // v3 fix #37 — mic-only voice typing mode (Wispr Flow style). When true
+    // the floating view is just the tiny mic, transcripts are typed into the
+    // focused box instead of run as commands, and no pill is ever shown.
+    // micOnlyDictating stays true across recognizer restarts so Rio can keep
+    // speaking without re-tapping, until he taps the mic again to stop.
+    private var micOnlyMode = false
+    private var micOnlyDictating = false
+    // Last saved mic-only position (-1 = never placed yet, use the default).
+    private var micOnlyPosX = -1
+    private var micOnlyPosY = -1
     private var pendingConfirmation: PendingConfirmation? = null
     private var pulseAnimator: ValueAnimator? = null
     private var lastOrbListeningState: Boolean? = null
     private var lastPillBody: String? = null
+    private var lastPillUpdateMs: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -141,10 +159,17 @@ class FloatingVoiceOverlayService : Service() {
             VoicePilotAccessibilityService.bankingPaused.collect { paused ->
                 if (paused) {
                     speechController.stopListening()
+                    micOnlyDictating = false
                     pendingConfirmation = null
                     showPill("Banking Guard", "VoicePilot paused automatically.", autoHideMs = 3500L)
                 }
             }
+        }
+
+        // v3 fix #37: mic-only mode is read from preferences whenever the
+        // service starts or the switch changes (ACTION_REFRESH_MODE).
+        serviceScope.launch {
+            micOnlyMode = preferences.getSnapshot().voiceTypingMicEnabled
         }
 
         serviceScope.launch {
@@ -160,12 +185,20 @@ class FloatingVoiceOverlayService : Service() {
                     )
                     if (listeningNow) startOrbPulse() else stopOrbPulse()
                 }
+                // v3 fix #37: mic-only mode shows NO pill at all — the pulsing
+                // mic is the whole listening state. Skip every pill update.
+                if (micOnlyMode) return@collect
                 if (st.isListening) {
                     val body = st.partialText.ifBlank { getString(R.string.listening_now) }
                     // v3 fix #3: only rewrite the pill when the heard text
                     // actually changes — never on every mic-level tick.
-                    if (body != lastPillBody) {
+                    // v3 Phase 3 fix #32: partial text arrives word by word;
+                    // rewriting the pill (TextView layout) on every word
+                    // janks the overlay. Throttle to ~4/second.
+                    val now = System.currentTimeMillis()
+                    if (body != lastPillBody && now - lastPillUpdateMs >= 250L) {
                         lastPillBody = body
+                        lastPillUpdateMs = now
                         showPill("Listening (${st.activeLanguageLabel})", body, autoHideMs = 0L)
                     }
                 } else if (st.lastError != null) {
@@ -184,7 +217,23 @@ class FloatingVoiceOverlayService : Service() {
             return START_NOT_STICKY
         }
         startForegroundSafely()
-        attachOverlayIfNeeded()
+        // v3 fix #37: the mic-only switch is read (again) before attaching,
+        // so a mode change swaps the floating view without a restart.
+        // ACTION_REFRESH_MODE re-attaches the other view; a plain start
+        // re-attaches only if nothing is showing yet.
+        val forceReattach = intent?.action == ACTION_REFRESH_MODE
+        serviceScope.launch {
+            val snapshot = preferences.getSnapshot()
+            micOnlyMode = snapshot.voiceTypingMicEnabled
+            micOnlyPosX = snapshot.voiceTypingMicX
+            micOnlyPosY = snapshot.voiceTypingMicY
+            if (forceReattach) {
+                detachOverlay()
+                attachOverlayIfNeeded()
+            } else {
+                attachOverlayIfNeeded()
+            }
+        }
         _isRunning.value = true
         return START_STICKY
     }
@@ -198,6 +247,7 @@ class FloatingVoiceOverlayService : Service() {
         // ViewModel may still be using it (v3 fix #5).
         SharedSpeechRecognition.backgroundTranscriptConsumer = null
         SharedSpeechRecognition.backgroundSessionEndHandler = null
+        micOnlyDictating = false
         executor.shutdown()
         detachOverlay()
         serviceScope.cancel()
@@ -248,6 +298,12 @@ class FloatingVoiceOverlayService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayIfNeeded() {
         if (overlayView != null) return
+        // v3 fix #37: mic-only mode shows the tiny dictation mic instead of
+        // the full orb — same service, same recognizer, just a smaller view.
+        if (micOnlyMode) {
+            attachMicOnlyIfNeeded()
+            return
+        }
         val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_orb, null)
         micButton = view.findViewById(R.id.floating_mic_button)
         statusPill = view.findViewById(R.id.floating_status_pill)
@@ -307,6 +363,91 @@ class FloatingVoiceOverlayService : Service() {
         windowManager.addView(view, params)
     }
 
+    /**
+     * v3 fix #37 — the tiny floating mic ONLY for voice typing (Wispr Flow
+     * style). One small pink mic, nothing else: no status pill, no command
+     * menu. Draggable anywhere — the position is saved in preferences and
+     * restored next time. Tap toggles dictation (see onFloatingMicTapped).
+     * The mic's pulse while listening is the only listening state shown.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachMicOnlyIfNeeded() {
+        val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_mic, null)
+        micButton = view.findViewById(R.id.floating_mic_button)
+        statusPill = null
+        statusTitle = null
+        statusBody = null
+
+        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        // Restore Rio's last position, or park at the right edge, about
+        // two-thirds down the screen, on first use.
+        val metrics = resources.displayMetrics
+        val defaultX = metrics.widthPixels - (72 * metrics.density).toInt()
+        val defaultY = (metrics.heightPixels * 0.62f).toInt()
+        val startPosX = micOnlyPosX.takeIf { it >= 0 } ?: defaultX
+        val startPosY = micOnlyPosY.takeIf { it >= 0 } ?: defaultY
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = startPosX
+            y = startPosY
+        }
+
+        var startX = 0
+        var startY = 0
+        var touchStartX = 0f
+        var touchStartY = 0f
+        var moved = false
+
+        micButton?.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x; startY = params.y
+                    touchStartX = event.rawX; touchStartY = event.rawY
+                    moved = false; true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchStartX).toInt()
+                    val dy = (event.rawY - touchStartY).toInt()
+                    if (abs(dx) > 14 || abs(dy) > 14) {
+                        moved = true
+                        params.x = startX + dx; params.y = startY + dy
+                        windowManager.updateViewLayout(view, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) {
+                        // Remember where Rio put it, so it is there next time.
+                        val finalX = params.x
+                        val finalY = params.y
+                        serviceScope.launch {
+                            preferences.setVoiceTypingMicPosition(finalX, finalY)
+                        }
+                    } else {
+                        onFloatingMicTapped()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        overlayView = view
+        windowManager.addView(view, params)
+    }
+
     private fun detachOverlay() {
         overlayView?.let { runCatching { windowManager.removeView(it) } }
         overlayView = null
@@ -314,6 +455,7 @@ class FloatingVoiceOverlayService : Service() {
 
     private fun onFloatingMicTapped() {
         if (VoicePilotAccessibilityService.bankingPaused.value) {
+            micOnlyDictating = false
             showPill("Banking Guard", "VoicePilot is paused on banking apps.", autoHideMs = 3000L)
             return
         }
@@ -324,6 +466,7 @@ class FloatingVoiceOverlayService : Service() {
             return
         }
         if (speechController.state.value.isListening) {
+            micOnlyDictating = false
             speechController.stopListening()
             hidePill()
             return
@@ -355,11 +498,20 @@ class FloatingVoiceOverlayService : Service() {
                     return@launch
                 }
             }
+            // v3 fix #37: in mic-only mode the tap starts a dictation session
+            // that keeps re-listening after every phrase until Rio taps again.
+            if (micOnlyMode) micOnlyDictating = true
             speechController.startListening(settings.speechLanguageTag)
         }
     }
 
     private fun handleSpokenCommand(transcript: String) {
+        // v3 fix #37: mic-only mode never runs commands — every transcript is
+        // dictated into the focused text box of whatever app Rio is in.
+        if (micOnlyMode) {
+            handleDictation(transcript)
+            return
+        }
         serviceScope.launch {
             val parsed = VoiceCommandParser.parse(transcript)
             val activePending = pendingConfirmation
@@ -399,11 +551,57 @@ class FloatingVoiceOverlayService : Service() {
         }
     }
 
+    /**
+     * v3 fix #37 — mic-only dictation. The transcript is typed into the
+     * focused text box of whatever app Rio is in, using the Accessibility
+     * service's appendIntoFocused(): read the field's current text, append
+     * the spoken words, rewrite with ACTION_SET_TEXT (which replaces the
+     * whole field — hence read-then-rewrite). Runs on Dispatchers.Default,
+     * never Main. No pill, no talk-back, no command parsing. Two tiny
+     * spoken edits are honoured so he can fix a word without the keyboard:
+     * "delete word" and "delete all" — everything else is typed as-is.
+     * Saying "stop dictation" ends the session instead of typing the words.
+     */
+    private fun handleDictation(transcript: String) {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return
+        val lower = clean.lowercase()
+        if (lower == "stop dictation" || lower == "stop typing" || lower == "stop listening") {
+            micOnlyDictating = false
+            speechController.stopListening()
+            return
+        }
+        serviceScope.launch {
+            val a11y = VoicePilotAccessibilityService.getInstance()
+            if (a11y == null) return@launch
+            withContext(Dispatchers.Default) {
+                when (lower) {
+                    "delete word", "delete last word" -> a11y.performFocusedTextEdit("delete_word")
+                    "delete all", "clear text", "clear all" -> a11y.performFocusedTextEdit("delete_all")
+                    else -> a11y.appendIntoFocused(clean)
+                }
+            }
+        }
+    }
+
     private suspend fun maybeContinueAlwaysListening() {
         // Never restart while waiting for a Yes/No confirmation — that flow
         // re-listens by itself after 1.2 seconds.
         if (pendingConfirmation != null) return
         val settings = preferences.getSnapshot()
+        // v3 fix #37: in mic-only mode the session restarts only while a
+        // dictation session is live (tap to start, tap to stop) — never
+        // because always-listening is on. That keeps dictation continuous
+        // across pauses without turning the mic into a command listener.
+        if (micOnlyMode) {
+            if (micOnlyDictating && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value) {
+                delay(1000L)
+                if (!speechController.state.value.isListening && _isRunning.value && micOnlyDictating) {
+                    speechController.startListening(settings.speechLanguageTag)
+                }
+            }
+            return
+        }
         if (settings.alwaysListeningEnabled && !VoicePilotAccessibilityService.bankingPaused.value && _isRunning.value) {
             delay(1000L)
             if (!speechController.state.value.isListening && _isRunning.value && pendingConfirmation == null) {
