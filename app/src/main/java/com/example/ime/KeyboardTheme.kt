@@ -73,6 +73,40 @@ enum class KeyboardThemeStyle(
      * #f6c9cf → #f3bcc7 (applied by the service, see renderAll).
      * Default theme for new installs (see VoicePilotPreferences).
      */
+    // v3 Phase 2 fix #13: two more keyboard designs to choose from.
+    // PINK_COMPACT is the same Pink Rose look, but tiny like Google's
+    // default keyboard — the service shrinks key height for this theme.
+    PINK_COMPACT(
+        id = "pink_compact",
+        displayName = "Pink Compact (Tiny)",
+        bgColor = Color.parseColor("#F6C9CF"),
+        toolbarBgColor = Color.parseColor("#F3BCC7"),
+        keyBgColor = Color.parseColor("#FFFFFF"),
+        keyBorderColor = Color.parseColor("#F3BCC7"),
+        specialKeyBgColor = Color.parseColor("#FDE7F0"),
+        accentBgColor = Color.parseColor("#DB2777"),
+        listeningBgColor = Color.parseColor("#EC4899"),
+        keyTextColor = Color.parseColor("#8A4A52"),
+        mutedTextColor = Color.parseColor("#B0707C"),
+        accentTextColor = Color.parseColor("#DB2777"),
+        mintAccentColor = Color.parseColor("#DB2777")
+    ),
+    // PINK_SKY: pink + soft purple sky, like the Google keyboard Rio showed.
+    PINK_SKY(
+        id = "pink_sky",
+        displayName = "Pink Sky",
+        bgColor = Color.parseColor("#E9C6F0"),
+        toolbarBgColor = Color.parseColor("#F3BCC7"),
+        keyBgColor = Color.parseColor("#FFF7F9"),
+        keyBorderColor = Color.parseColor("#E9C6F0"),
+        specialKeyBgColor = Color.parseColor("#FDE7F0"),
+        accentBgColor = Color.parseColor("#C026D3"),
+        listeningBgColor = Color.parseColor("#EC4899"),
+        keyTextColor = Color.parseColor("#6B2A5E"),
+        mutedTextColor = Color.parseColor("#A06A9E"),
+        accentTextColor = Color.parseColor("#C026D3"),
+        mintAccentColor = Color.parseColor("#DB2777")
+    ),
     PINK_ROSE(
         id = "pink_rose",
         displayName = "Pink Rose",

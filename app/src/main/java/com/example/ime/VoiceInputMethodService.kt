@@ -37,6 +37,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.accessibility.VoicePilotAccessibilityService
 import com.example.data.VoicePilotPreferences
+import com.example.firebase.VoicePilotAiBrain
 import com.example.voice.EnglishGrammarFixer
 import com.example.voice.GrammarFixResult
 import com.example.voice.OfflineKeyboardDictionary
@@ -1287,6 +1288,33 @@ class VoiceInputMethodService : InputMethodService() {
         val prefix = if (needsLeadingSpace) " " else ""
         val committed = prefix + result.fixed
         ic.commitText(committed, 1)
+
+        // v3 Phase 2: Auto Translate actually translates now. When the
+        // long-press send menu switch is ON, the dictated text is sent
+        // through the AI brain (Urdu -> English by default, or the pair
+        // chosen in the Translator section) and the typed text is swapped
+        // for the translation. Offline it falls back to the on-device
+        // phrase map in the brain.
+        if (autoTranslateEnabled) {
+            imeScope.launch {
+                val snap = VoicePilotPreferences(applicationContext).getSnapshot()
+                val translated = runCatching {
+                    VoicePilotAiBrain(applicationContext).translateText(
+                        result.fixed, snap.translateFrom, snap.translateTo
+                    )
+                }.getOrNull().orEmpty()
+                if (translated.isNotBlank() && !translated.equals(result.fixed, ignoreCase = true) &&
+                    !translated.startsWith("Offline:")
+                ) {
+                    currentInputConnection?.deleteSurroundingText(committed.length, 0)
+                    currentInputConnection?.commitText(prefix + translated, 1)
+                    liveVoicePreview = translated
+                    statusText?.text = "Translated"
+                    renderToolbar()
+                    refreshSuggestions()
+                }
+            }
+        }
 
         liveVoicePreview = result.fixed
         if (!incognitoMode && grammarFixEnabled && result.fixed != rawSpoken) {
