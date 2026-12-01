@@ -11,15 +11,24 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.security.SafetyRunner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 data class ScreenButtonNode(
     val index: Int,
@@ -67,6 +76,13 @@ class VoicePilotAccessibilityService : AccessibilityService() {
     private var guideOverlayView: GuideOverlayCanvasView? = null
     private var lastTreeFingerprint: Int = 0
     private var activeGridRegion: RectF? = null
+    // v3 fix #2: screen reads run on a background thread, debounced, and only
+    // rebuilt when the screen actually changed (fingerprint comparison). View
+    // operations (add/remove/invalidate) always hop back to the main thread.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var refreshDebounceJob: Job? = null
+    private var lastWindowEventAtMs = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -88,13 +104,37 @@ class VoicePilotAccessibilityService : AccessibilityService() {
                 return
             }
         }
-        refreshScreenNodes()
+        // v3 fix #2: most events (scrolls, text changes) do NOT need a screen
+        // rebuild — that was the scroll-lag freeze. Only window/content changes
+        // and taps rebuild, debounced, on a background thread.
+        when (event?.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                val now = System.currentTimeMillis()
+                if (now - lastWindowEventAtMs < 120L) return
+                lastWindowEventAtMs = now
+                scheduleRefresh()
+            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> scheduleRefresh()
+            else -> return
+        }
+    }
+
+    /** Debounces screen rebuilds: at most one refresh per ~250 ms, on a background thread. */
+    private fun scheduleRefresh() {
+        refreshDebounceJob?.cancel()
+        refreshDebounceJob = serviceScope.launch {
+            delay(250L)
+            refreshScreenNodes()
+        }
     }
 
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         super.onDestroy()
+        refreshDebounceJob?.cancel()
+        serviceScope.cancel()
         hideOverlays()
         instance = null
         _isConnected.value = false
@@ -114,10 +154,17 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         val collected = mutableListOf<ScreenButtonNode>()
         val fpBuilder = StringBuilder()
         traverseButtons(root, collected, fpBuilder)
-        lastTreeFingerprint = fpBuilder.toString().hashCode()
+        val fingerprint = fpBuilder.toString().hashCode()
+        // v3 fix #2: if the screen did not change, skip publishing and skip the
+        // overlay redraw — most events rebuild an identical list otherwise.
+        if (fingerprint == lastTreeFingerprint && _visibleButtons.value.isNotEmpty()) {
+            return _visibleButtons.value
+        }
+        lastTreeFingerprint = fingerprint
         _visibleButtons.value = collected
 
         if (_guideMode.value == OverlayGuideMode.NUMBERS) {
+            // Overlay views live on the main thread; postInvalidate is thread-safe.
             guideOverlayView?.updateNumbers(collected)
         }
         return collected
@@ -178,6 +225,12 @@ class VoicePilotAccessibilityService : AccessibilityService() {
     }
 
     fun hideOverlays() {
+        // WindowManager view removal must run on the main thread; command
+        // execution now runs on Dispatchers.Default (v3 fix #1).
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { hideOverlays() }
+            return
+        }
         _guideMode.value = OverlayGuideMode.NONE
         activeGridRegion = null
         guideOverlayView?.let { v -> runCatching { windowManager?.removeView(v) } }
@@ -474,6 +527,12 @@ class VoicePilotAccessibilityService : AccessibilityService() {
     }
 
     private fun attachOrUpdateOverlay(mode: OverlayGuideMode, buttons: List<ScreenButtonNode>, gridRegion: RectF?) {
+        // WindowManager addView must run on the main thread; command execution
+        // now runs on Dispatchers.Default (v3 fix #1).
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { attachOrUpdateOverlay(mode, buttons, gridRegion) }
+            return
+        }
         val wm = windowManager ?: return
         val existing = guideOverlayView
         if (existing != null) {
@@ -506,11 +565,11 @@ class VoicePilotAccessibilityService : AccessibilityService() {
             style = Paint.Style.FILL
         }
         private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E61D4ED8")
+            color = Color.parseColor("#E6DB2777")
             style = Paint.Style.FILL
         }
         private val badgeBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#93C5FD")
+            color = Color.parseColor("#F9A8D4")
             style = Paint.Style.STROKE
             strokeWidth = 3f
         }
@@ -536,12 +595,12 @@ class VoicePilotAccessibilityService : AccessibilityService() {
             mode = newMode
             buttons = newButtons
             gridRegion = region
-            invalidate()
+            postInvalidate()
         }
 
         fun updateNumbers(newButtons: List<ScreenButtonNode>) {
             buttons = newButtons
-            invalidate()
+            postInvalidate()
         }
 
         override fun onDraw(canvas: Canvas) {
