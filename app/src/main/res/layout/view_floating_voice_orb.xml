@@ -9,12 +9,12 @@
 
     <ImageButton
         android:id="@+id/floating_mic_button"
-        android:layout_width="62dp"
-        android:layout_height="62dp"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
         android:background="@drawable/bg_keyboard_mic_idle"
         android:contentDescription="@string/tap_to_speak"
         android:elevation="10dp"
-        android:padding="14dp"
+        android:padding="10dp"
         android:scaleType="fitCenter"
         android:src="@drawable/ic_mic_white" />
 
@@ -38,7 +38,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="VoicePilot"
-            android:textColor="#60A5FA"
+            android:textColor="#DB2777"
             android:textSize="11sp"
             android:textStyle="bold" />
 
