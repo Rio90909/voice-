@@ -104,6 +104,12 @@ class VoiceInputMethodService : InputMethodService() {
     private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var backspaceRepeatRunnable: Runnable? = null
 
+    // v3 Phase 3 fix #32: suggestion strip is only rebuilt when the word
+    // being typed actually changed; mic-scale updates are throttled.
+    private var lastSuggestionPrefix: String? = null
+    private var lastSuggestionPrevWord: String? = null
+    private var lastMicScaleMs: Long = 0L
+
     override fun onCreate() {
         super.onCreate()
         registerClipboardObserver()
@@ -618,7 +624,7 @@ class VoiceInputMethodService : InputMethodService() {
                     else -> ShiftState.OFF
                 }
                 lastShiftTapMs = now
-                renderActivePanel()
+                refreshShiftLabels()
             }
         )
         for (ch in KeyboardLayouts.qwertyRow3) {
@@ -1092,12 +1098,48 @@ class VoiceInputMethodService : InputMethodService() {
         }
     }
 
+    /**
+     * v3 Phase 3 fix #32 — the old code rebuilt the ENTIRE keyboard panel
+     * (30+ buttons recreated) on every first letter after a sentence start,
+     * and again whenever auto-capitalise flipped the shift state. That full
+     * rebuild on every tap is the keyboard lag. Now the existing keys are
+     * updated in place: single-letter keys just change case, nothing is
+     * recreated, no layout pass over a new tree.
+     */
+    private fun refreshShiftLabels() {
+        if (panelMode != KeyboardPanelMode.QWERTY) return
+        val isUpper = shiftState != ShiftState.OFF
+        val container = panelContainer ?: return
+        fun walk(view: View) {
+            if (view is Button) {
+                val t = view.text?.toString().orEmpty()
+                when {
+                    t.length == 1 && t[0].isLetter() -> {
+                        val wanted = if (isUpper) t.uppercase() else t.lowercase()
+                        if (t != wanted) view.text = wanted
+                    }
+                    t in setOf("⇧", "⬆", "⇪") -> {
+                        val wanted = when (shiftState) {
+                            ShiftState.OFF -> "⇧"
+                            ShiftState.ONCE -> "⬆"
+                            ShiftState.CAPS_LOCK -> "⇪"
+                        }
+                        if (t != wanted) view.text = wanted
+                    }
+                }
+            } else if (view is android.view.ViewGroup) {
+                for (i in 0 until view.childCount) walk(view.getChildAt(i))
+            }
+        }
+        walk(container)
+    }
+
     private fun typeCharacter(ch: String) {
         triggerHaptic()
         currentInputConnection?.commitText(ch, 1)
         if (shiftState == ShiftState.ONCE) {
             shiftState = ShiftState.OFF
-            renderActivePanel()
+            refreshShiftLabels()
         }
         refreshSuggestions()
     }
@@ -1137,7 +1179,7 @@ class VoiceInputMethodService : InputMethodService() {
         val next = if (shouldCap) ShiftState.ONCE else ShiftState.OFF
         if (next != shiftState && panelMode == KeyboardPanelMode.QWERTY) {
             shiftState = next
-            renderActivePanel()
+            refreshShiftLabels()
         }
     }
 
@@ -1169,6 +1211,11 @@ class VoiceInputMethodService : InputMethodService() {
             }
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) {
+                // v3 Phase 3 fix #32: mic-level ticks arrive many times a
+                // second — throttle the mic scale to ~7/second (transform only).
+                val now = System.currentTimeMillis()
+                if (now - lastMicScaleMs < 140L) return
+                lastMicScaleMs = now
                 val scale = (1f + ((rmsdB + 2f) / 34f).coerceIn(0f, 0.16f))
                 voiceMicButton?.scaleX = scale
                 voiceMicButton?.scaleY = scale
@@ -1242,19 +1289,34 @@ class VoiceInputMethodService : InputMethodService() {
         renderToolbar()
     }
 
+    // v3 Phase 3 fix #34 — voice commands while dictating, so Rio never has
+    // to touch the keyboard mid-sentence. Said out loud, they edit the text
+    // instead of being typed as words. "Correct last word" deletes the word
+    // and starts listening again so he can re-say it straight away.
     private fun commitDictatedEnglish(rawSpoken: String) {
         val lower = rawSpoken.lowercase().trim()
         when (lower) {
-            "delete last word", "erase last word" -> {
+            "delete last word", "erase last word", "delete word", "delete that word" -> {
                 deleteLastWord(); statusText?.text = "Deleted last word"; liveVoicePreview = "Deleted last word."; return
             }
             "delete last sentence", "erase last sentence" -> {
                 deleteLastSentence(); statusText?.text = "Deleted sentence"; liveVoicePreview = "Deleted last sentence."; return
             }
+            "delete letter", "delete last letter", "backspace" -> {
+                currentInputConnection?.deleteSurroundingText(1, 0)
+                statusText?.text = "Deleted a letter"; liveVoicePreview = "Deleted a letter."; refreshSuggestions(); return
+            }
+            "correct last word", "fix last word", "correct that", "fix that" -> {
+                deleteLastWord()
+                statusText?.text = "Say the word again"
+                liveVoicePreview = "Say the word again."
+                startEnglishVoiceInput()
+                return
+            }
             "undo", "undo fix" -> {
                 revertLastGrammarFix(); return
             }
-            "clear all", "delete all" -> {
+            "clear all", "delete all", "delete everything", "clear everything" -> {
                 currentInputConnection?.deleteSurroundingText(250, 0)
                 statusText?.text = "Cleared text"
                 liveVoicePreview = "Cleared text."
@@ -1264,6 +1326,19 @@ class VoiceInputMethodService : InputMethodService() {
             "new line", "next line" -> {
                 commitRaw("\n"); liveVoicePreview = "Inserted new line."; return
             }
+            "next field", "next box", "go to next field", "next" -> {
+                nextField(); liveVoicePreview = "Moved to the next box."; return
+            }
+            "stop dictation", "stop listening", "stop voice", "enough", "stop typing" -> {
+                stopVoiceInput()
+                statusText?.text = "Voice off"
+                liveVoicePreview = "Voice off. Tap the mic to speak again."
+                return
+            }
+            "full stop", "period" -> { commitRaw(". "); liveVoicePreview = "."; return }
+            "comma" -> { commitRaw(", "); liveVoicePreview = ","; return }
+            "question mark" -> { commitRaw("? "); liveVoicePreview = "?"; return }
+            "exclamation mark", "exclamation" -> { commitRaw("! "); liveVoicePreview = "!"; return }
             "send", "send it", "press enter" -> {
                 handleEnterAction(); liveVoicePreview = "Sent."; return
             }
@@ -1317,6 +1392,11 @@ class VoiceInputMethodService : InputMethodService() {
         }
 
         liveVoicePreview = result.fixed
+        // v3 Phase 3 fix #33 — dictated text fades in smoothly (~150 ms,
+        // opacity only) instead of appearing instantly flat. The text in the
+        // other app's box cannot be animated by a keyboard, so the fade
+        // lives on VoicePilot's own dictation preview line.
+        animateDictatedPreview(result.fixed)
         if (!incognitoMode && grammarFixEnabled && result.fixed != rawSpoken) {
             lastCommittedFixed = committed
             lastCommittedRaw = prefix + rawSpoken
@@ -1327,6 +1407,28 @@ class VoiceInputMethodService : InputMethodService() {
             statusText?.text = if (incognitoMode) "Typed (Incognito)" else "Typed (EN)"
         }
         renderToolbar()
+        refreshSuggestions()
+    }
+
+    /** v3 Phase 3 fix #34 — "next field": move to the next text box by voice. */
+    private fun animateDictatedPreview(text: String) {
+        val v = voicePreviewView ?: return
+        v.alpha = 0f
+        v.text = text
+        v.animate().cancel()
+        v.animate().alpha(1f).setDuration(150L).start()
+    }
+
+    private fun nextField() {
+        val ic = currentInputConnection ?: return
+        val actionId = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
+            ?: EditorInfo.IME_ACTION_NONE
+        if (actionId == EditorInfo.IME_ACTION_NEXT) {
+            ic.performEditorAction(EditorInfo.IME_ACTION_NEXT)
+            return
+        }
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_TAB))
         refreshSuggestions()
     }
 
@@ -1386,6 +1488,13 @@ class VoiceInputMethodService : InputMethodService() {
         val tokens = before.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
         val prefix = if (endsWithSpace) "" else tokens.lastOrNull().orEmpty()
         val prevWord = if (endsWithSpace) tokens.lastOrNull().orEmpty() else tokens.dropLast(1).lastOrNull().orEmpty()
+
+        // v3 Phase 3 fix #32: the strip was rebuilt (8 new Buttons +
+        // dictionary lookup) on EVERY keystroke. If the word being typed
+        // did not change, there is nothing new to show — skip the rebuild.
+        if (prefix == lastSuggestionPrefix && prevWord == lastSuggestionPrevWord) return
+        lastSuggestionPrefix = prefix
+        lastSuggestionPrevWord = prevWord
 
         val suggestions = OfflineKeyboardDictionary.suggest(prefix, prevWord)
         val density = resources.displayMetrics.density
