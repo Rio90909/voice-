@@ -82,7 +82,10 @@ import com.example.ui.VoicePilotViewModel
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.authStateFlow
 import com.example.ui.auth.signOutUser
+import com.example.ui.screens.AgentTasksScreen
+import com.example.ui.screens.AiChatScreen
 import com.example.ui.screens.KeyboardReaderScreen
+import com.example.ui.screens.TranslatorScreen
 import com.example.ui.screens.LiveVoiceFeedbackBanner
 import com.example.ui.screens.MemoryVaultScreen
 import com.example.ui.screens.SetupHomeScreen
@@ -112,6 +115,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // v3 Phase 2 fix #14: crash guard — log any uncaught crash, then
+        // let Android handle it as before. Never silently swallow a crash.
+        val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            android.util.Log.e("VoicePilotCrash", "Uncaught in " + thread.name, error)
+            defaultHandler?.uncaughtException(thread, error)
+        }
         // CRITICAL: Configure Firebase App Check FIRST before any UI, ViewModel, or Firebase call
         configureAppCheck(this, intent)
         enableEdgeToEdge()
@@ -216,6 +226,12 @@ private fun VoicePilotAuthenticatedApp(
     val overlayGuideMode by viewModel.overlayGuideMode.collectAsStateWithLifecycle()
     val visibleScreenButtons by viewModel.visibleScreenButtons.collectAsStateWithLifecycle()
     val highlightedTargetId by viewModel.highlightedTargetId.collectAsStateWithLifecycle()
+    val liveMessages by viewModel.liveMessages.collectAsStateWithLifecycle()
+    val isLiveConversation by viewModel.isLiveConversation.collectAsStateWithLifecycle()
+
+    LaunchedEffect(uiState.activeTab) {
+        if (uiState.activeTab == VoicePilotTab.TASKS) viewModel.refreshAgentTasks()
+    }
 
     LaunchedEffect(uiState.windowBrightness) {
         uiState.windowBrightness?.let(onApplyWindowBrightness)
@@ -388,7 +404,10 @@ private fun VoicePilotAuthenticatedApp(
                                     onOpenVoiceHub = { viewModel.selectTab(VoicePilotTab.HUB) },
                                     onOpenVoiceLock = { viewModel.selectTab(VoicePilotTab.VOICE_LOCK) },
                                     onOpenKeyboard = { viewModel.selectTab(VoicePilotTab.KEYBOARD_READER) },
-                                    onOpenMemory = { viewModel.selectTab(VoicePilotTab.MEMORY_VAULT) }
+                                    onOpenMemory = { viewModel.selectTab(VoicePilotTab.MEMORY_VAULT) },
+                                    onOpenAiChat = { viewModel.selectTab(VoicePilotTab.AI_CHAT) },
+                                    onOpenTranslator = { viewModel.selectTab(VoicePilotTab.TRANSLATOR) },
+                                    onOpenTasks = { viewModel.selectTab(VoicePilotTab.TASKS) }
                                 )
 
                                 VoicePilotTab.HUB -> VoiceHubScreen(
@@ -479,6 +498,38 @@ private fun VoicePilotAuthenticatedApp(
                                     onAddVaultNote = viewModel::saveEncryptedVaultNote,
                                     onToggleDecryptVaultNote = viewModel::toggleDecryptVaultNote,
                                     onDeleteVaultNote = viewModel::deleteVaultNote
+                                )
+
+                                VoicePilotTab.AI_CHAT -> AiChatScreen(
+                                    chatMessages = uiState.chatMessages,
+                                    chatBusy = uiState.chatBusy,
+                                    isLive = isLiveConversation,
+                                    liveMessages = liveMessages,
+                                    onSendChat = viewModel::sendChatMessage,
+                                    onClearChat = viewModel::clearChat,
+                                    onStartLive = viewModel::startLiveConversation,
+                                    onStopLive = viewModel::stopLiveConversation,
+                                    onSendLiveText = viewModel::sendLiveText,
+                                    onStartVoiceCommand = startVoiceCommandWithPermission
+                                )
+
+                                VoicePilotTab.TRANSLATOR -> TranslatorScreen(
+                                    translateFrom = settings.translateFrom,
+                                    translateTo = settings.translateTo,
+                                    translationResult = uiState.translationResult,
+                                    translationBusy = uiState.translationBusy,
+                                    onTranslate = viewModel::translateNow,
+                                    onSetLanguages = viewModel::setTranslateLanguages,
+                                    onSpeakResult = { text ->
+                                        scope.launch { viewModel.executor.speakReply(text) }
+                                    },
+                                    onStartVoiceCommand = startVoiceCommandWithPermission
+                                )
+
+                                VoicePilotTab.TASKS -> AgentTasksScreen(
+                                    tasks = uiState.agentTasks,
+                                    onStartTask = viewModel::startAgentTask,
+                                    onDeleteTask = viewModel::deleteAgentTask
                                 )
 
                                 VoicePilotTab.VOICE_LOCK -> VoiceLockScreen(
