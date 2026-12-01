@@ -361,6 +361,18 @@ class VoicePilotAccessibilityService : AccessibilityService() {
         }
     }
 
+    // v3 Phase 2 fix #17: type into the focused box (address bar, search
+    // box, form) in Chrome or any app, by voice, no hands.
+    fun typeIntoFocused(text: String): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active screen."
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false to "Tap a text box first, then say type."
+        val args = android.os.Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        return if (ok) true to "Typed \"$text\"." else false to "That box would not take text."
+    }
+
     fun scrollScreen(forward: Boolean): Boolean {
         val root = rootInActiveWindow ?: return false
         if (SafetyRunner.isBankingPackage(root.packageName?.toString())) return false
