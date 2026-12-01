@@ -279,7 +279,7 @@ fun VoiceLockScreen(
                         Text("AI Brain & Bring-Your-Own Key", style = MaterialTheme.typography.titleLarge)
                     }
                     Text(
-                        "Gemini runs securely via Firebase AI Logic (no raw API key in APK). Optionally add encrypted failover keys for OpenAI, OpenRouter, Groq, or Hugging Face.",
+                        "Gemini runs securely via Firebase AI Logic (no raw API key in APK). If AI answers fail, add your own FREE Gemini key — pick “Gemini (Direct Key)” below, paste the key, and it is tried first. You can also add encrypted failover keys for Groq, OpenRouter, OpenAI, or Hugging Face. Keys are pasted here and encrypted on your phone — never in the app's code.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
