@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v3 fix #37 — floating mic ONLY for voice typing (Wispr Flow style).
+     Nothing else: no status pill, no command menu, no talk-back text.
+     Just one small pink mic, draggable anywhere. The listening state is
+     shown only by the mic's pulse (bg_keyboard_mic_listening + scale pulse
+     in FloatingVoiceOverlayService), never by a text pill. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/floating_mic_only_root"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:padding="4dp">
+
+    <ImageButton
+        android:id="@+id/floating_mic_button"
+        android:layout_width="56dp"
+        android:layout_height="56dp"
+        android:background="@drawable/bg_keyboard_mic_idle"
+        android:contentDescription="@string/tap_to_speak"
+        android:elevation="10dp"
+        android:padding="12dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_mic_white" />
+
+</FrameLayout>
