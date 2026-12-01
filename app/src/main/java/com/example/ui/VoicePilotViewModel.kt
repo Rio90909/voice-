@@ -37,6 +37,7 @@ import com.example.voice.OfflineToneShifter
 import com.example.voice.OwnerVoiceProfileEngine
 import com.example.voice.ScrollDirection
 import com.example.voice.SentenceMode
+import com.example.voice.SharedSpeechRecognition
 import com.example.voice.SpeechRecognitionController
 import com.example.voice.SpeechUiState
 import com.example.voice.VoiceCommand
@@ -45,6 +46,7 @@ import com.example.voice.VoiceCommandParser
 import com.example.voice.VoiceVerificationResult
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +57,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "VoicePilotViewModel"
 
@@ -192,12 +195,29 @@ class VoicePilotViewModel(
         }
     )
 
-    private val speechController = SpeechRecognitionController(appContext) { transcript ->
-        if (activeDictationMode) {
-            activeDictationMode = false
-            applyDictationToSandbox(transcript)
-        } else {
-            processSpokenCommand(transcript)
+    // v3 fix #5: ONE shared recognizer for the whole app (see SharedSpeechRecognition).
+    // This ViewModel is the foreground consumer — transcripts arrive here only while
+    // the app is open; the floating orb service handles them when it is not.
+    private val speechController: SpeechRecognitionController = SharedSpeechRecognition.get(appContext).also {
+        SharedSpeechRecognition.foregroundTranscriptConsumer = { transcript ->
+            if (activeDictationMode) {
+                activeDictationMode = false
+                applyDictationToSandbox(transcript)
+            } else {
+                processSpokenCommand(transcript)
+            }
+        }
+        // v3 fix #5: 24/7 listening restarts after EVERY result AND every error.
+        SharedSpeechRecognition.foregroundSessionEndHandler = {
+            viewModelScope.launch {
+                val s = preferences.getSnapshot()
+                if (s.alwaysListeningEnabled && !speechController.state.value.isListening) {
+                    delay(1000L)
+                    if (!speechController.state.value.isListening) {
+                        speechController.startListening(s.speechLanguageTag)
+                    }
+                }
+            }
         }
     }
 
@@ -224,7 +244,14 @@ class VoicePilotViewModel(
         }
         viewModelScope.launch {
             speechState.collect { st ->
-                if (st.isListening) _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.LISTENING)
+                // v3 fix #3: only change the orb face when the listening state
+                // actually changes — never on every mic-level tick.
+                val current = _uiState.value.orbFace
+                if (st.isListening && current != OrbFaceState.LISTENING) {
+                    _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.LISTENING)
+                } else if (!st.isListening && current == OrbFaceState.LISTENING) {
+                    _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.IDLE)
+                }
             }
         }
 
@@ -448,7 +475,11 @@ class VoicePilotViewModel(
             }
 
             // 4. Execute via VoiceCommandExecutor (Accessibility / System / WhatsApp confirmation / Intents)
-            val execOutcome = executor.execute(parsed, rawTranscript = cleaned, safetyLevel = safetyLevel)
+            // v3 fix #1: command work runs off the main thread so a slow command
+            // can never freeze the app ("VoicePilot isn't responding").
+            val execOutcome = withContext(Dispatchers.Default) {
+                executor.execute(parsed, rawTranscript = cleaned, safetyLevel = safetyLevel)
+            }
             if (execOutcome.pendingConfirmation != null) {
                 setPendingConfirmation(execOutcome.pendingConfirmation)
                 recordOutcome(cleaned, execOutcome)
@@ -458,13 +489,15 @@ class VoicePilotViewModel(
             // 5. If open-ended speech, route through Firebase AI Logic (Gemini 3.5 / 3.8) + BYOK + Offline fallback
             if (execOutcome.needsAiFallback) {
                 _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.THINKING)
-                val decision = aiBrain.askAssistant(
-                    userSpeech = cleaned,
-                    persona = persona.value,
-                    memories = memories.value,
-                    screenButtons = visibleScreenButtons.value.map { it.label },
-                    offlineOnly = settings.value.offlineOnlyMode
-                )
+                val decision = withContext(Dispatchers.Default) {
+                    aiBrain.askAssistant(
+                        userSpeech = cleaned,
+                        persona = persona.value,
+                        memories = memories.value,
+                        screenButtons = visibleScreenButtons.value.map { it.label },
+                        offlineOnly = settings.value.offlineOnlyMode
+                    )
+                }
                 val ms = System.currentTimeMillis() - startMs
                 _uiState.value = _uiState.value.copy(
                     lastModelUsed = decision.modelUsed,
@@ -577,11 +610,15 @@ class VoicePilotViewModel(
             _uiState.value = _uiState.value.copy(isHumListening = false, ownerVerifyAmplitude = 0f)
             when (gesture) {
                 HumGesture.LOW_HUM_SCROLL_DOWN -> {
-                    val out = executor.execute(VoiceCommand.Scroll(ScrollDirection.DOWN), "go down")
+                    val out = withContext(Dispatchers.Default) {
+                        executor.execute(VoiceCommand.Scroll(ScrollDirection.DOWN), "go down")
+                    }
                     recordOutcome("Low Hum (${pitch.toInt()} Hz)", out)
                 }
                 HumGesture.HIGH_HUM_SCROLL_UP -> {
-                    val out = executor.execute(VoiceCommand.Scroll(ScrollDirection.UP), "go up")
+                    val out = withContext(Dispatchers.Default) {
+                        executor.execute(VoiceCommand.Scroll(ScrollDirection.UP), "go up")
+                    }
                     recordOutcome("High Hum (${pitch.toInt()} Hz)", out)
                 }
                 HumGesture.NONE -> {
@@ -633,7 +670,9 @@ class VoicePilotViewModel(
         val raw = _uiState.value.dictationDraft.ifBlank { return }
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isPolishingWithAi = true)
-            val (polished, engine) = aiBrain.polishDictation(raw, tone = "clear and natural")
+            val (polished, engine) = withContext(Dispatchers.Default) {
+                aiBrain.polishDictation(raw, tone = "clear and natural")
+            }
             _uiState.value = _uiState.value.copy(
                 isPolishingWithAi = false,
                 dictationDraft = polished,
@@ -704,7 +743,9 @@ class VoicePilotViewModel(
             cloudRepo.incrementScriptRunCount(script.id)
             for (step in script.steps) {
                 val cmd = VoiceCommandParser.parse(step)
-                val out = executor.execute(cmd, rawTranscript = step)
+                val out = withContext(Dispatchers.Default) {
+                    executor.execute(cmd, rawTranscript = step)
+                }
                 recordOutcome("Script: $step", out)
                 delay(650L)
             }
@@ -806,7 +847,9 @@ class VoicePilotViewModel(
     fun testProviderConnection(provider: ByokProvider) {
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(testingProviderId = provider.id)
-            val result = aiBrain.testProviderConnection(provider)
+            val result = withContext(Dispatchers.Default) {
+                aiBrain.testProviderConnection(provider)
+            }
             val updated = _uiState.value.byokTestResults.toMutableMap()
             updated[provider.id] = result
             _uiState.value = _uiState.value.copy(
@@ -828,7 +871,12 @@ class VoicePilotViewModel(
             append("Owner Lock: ${if (settings.value.ownerLockEnabled && settings.value.isOwnerEnrolled) "ON" else "OFF"}. ")
             append("Banking Guard: HARDLINE ON. ")
             append("Network: ${if (online) "Online (Gemini AI Logic ready)" else "Offline (On-device mode ready)"}. ")
-            append("Thermal: ${if (warm) "Warm (Lite model)" else "Normal"}.")
+            append("Thermal: ${if (warm) "Warm (Lite model)" else "Normal"}. ")
+            // v3 fix #4: App Check uses the debug provider in debug builds. If AI
+            // answers keep failing, the debug token printed in Logcat at first run
+            // must be registered in the Firebase console (App Check → Apps →
+            // debug token). That console step is done by Rio, not by code.
+            append("App Check: debug provider — if Gemini says the token is invalid, register the debug token from Logcat in the Firebase console.")
         }
         _uiState.value = _uiState.value.copy(doctorReport = report)
         return report
@@ -925,6 +973,7 @@ class VoicePilotViewModel(
     fun setKeyboardTheme(themeId: String) { viewModelScope.launch { preferences.setKeyboardTheme(themeId) } }
     fun setKeyboardSentenceMode(modeId: String) { viewModelScope.launch { preferences.setKeyboardSentenceMode(modeId) } }
     fun setKeyboardHapticsEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setKeyboardHapticsEnabled(enabled) } }
+    fun setAutoTranslateEnabled(enabled: Boolean) { viewModelScope.launch { preferences.setAutoTranslateEnabled(enabled) } }
     fun addReminder(title: String, timeLabel: String) { viewModelScope.launch { preferences.addReminder(title, timeLabel) } }
     fun toggleReminder(id: String) { viewModelScope.launch { preferences.toggleReminder(id) } }
     fun deleteReminder(id: String) { viewModelScope.launch { preferences.deleteReminder(id) } }
@@ -934,7 +983,10 @@ class VoicePilotViewModel(
     override fun onCleared() {
         super.onCleared()
         confirmationTickerJob?.cancel()
-        speechController.destroy()
+        // Unregister from the shared recognizer — never destroy it here, the
+        // floating orb service may still be using it (v3 fix #5).
+        SharedSpeechRecognition.foregroundTranscriptConsumer = null
+        SharedSpeechRecognition.foregroundSessionEndHandler = null
         executor.shutdown()
     }
 }
