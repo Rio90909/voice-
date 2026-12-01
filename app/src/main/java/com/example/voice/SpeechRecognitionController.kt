@@ -18,9 +18,9 @@ data class SpeechLanguageOption(
 )
 
 val SUPPORTED_SPEECH_LANGUAGES = listOf(
-    SpeechLanguageOption("auto", "Any (Auto)"),
     SpeechLanguageOption("en-US", "English"),
     SpeechLanguageOption("ur-PK", "اردو Urdu"),
+    SpeechLanguageOption("auto", "Any (Auto)"),
     SpeechLanguageOption("hi-IN", "हिन्दी Hindi"),
     SpeechLanguageOption("ar-SA", "العربية Arabic"),
     SpeechLanguageOption("es-ES", "Español"),
@@ -31,26 +31,40 @@ data class SpeechUiState(
     val isListening: Boolean = false,
     val rmsNormalized: Float = 0f,
     val partialText: String = "",
-    val activeLanguageLabel: String = "Any (Auto)",
+    val activeLanguageLabel: String = "English",
     val lastError: String? = null
 )
 
 /**
- * Multi-language Android SpeechRecognizer controller supporting Auto/Any language detection
- * (English, Urdu, Hindi, Arabic, Spanish, French, and device default) for Voice Access control.
+ * Multi-language Android SpeechRecognizer controller.
+ * v3: English (en-US) is the default language, Urdu (ur-PK) second — "Any (Auto)" is only
+ * an explicit choice, never the default (fix #6). One shared instance serves the whole app
+ * through SharedSpeechRecognition, so the floating orb and the app never fight for one mic
+ * (fix #5). Mic-level (RMS) updates are throttled so the UI does not recompose on every
+ * mic tick (fix #3). A single "no match" auto-retries once before reporting (fix #5).
+ * Callers that want 24/7 listening set [onSessionEnded] and restart from there.
  */
 class SpeechRecognitionController(
     private val context: Context,
-    private val onFinalTranscript: (String) -> Unit
+    var onFinalTranscript: (String) -> Unit
 ) {
     private var recognizer: SpeechRecognizer? = null
+
+    /** Called after every session ends — after a result (null) or after an error (message). */
+    var onSessionEnded: ((String?) -> Unit)? = null
+
+    private var currentLanguageTag = "en-US"
+    private var userStopped = false
+    private var noMatchRetried = false
+    private var lastRmsEmitMs = 0L
+    private var lastRmsValue = -1f
 
     private val _state = MutableStateFlow(SpeechUiState())
     val state: StateFlow<SpeechUiState> = _state.asStateFlow()
 
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    fun startListening(languageTag: String = "auto") {
+    fun startListening(languageTag: String = "en-US") {
         if (!isAvailable()) {
             _state.value = _state.value.copy(
                 isListening = false,
@@ -60,8 +74,13 @@ class SpeechRecognitionController(
         }
 
         stopListening()
+        currentLanguageTag = languageTag.ifBlank { "en-US" }
+        userStopped = false
+        noMatchRetried = false
+        lastRmsEmitMs = 0L
+        lastRmsValue = -1f
 
-        val langLabel = SUPPORTED_SPEECH_LANGUAGES.firstOrNull { it.tag == languageTag }?.label ?: languageTag
+        val langLabel = SUPPORTED_SPEECH_LANGUAGES.firstOrNull { it.tag == currentLanguageTag }?.label ?: currentLanguageTag
         val sr = SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
@@ -74,7 +93,13 @@ class SpeechRecognitionController(
             }
 
             override fun onRmsChanged(rmsdB: Float) {
+                // v3 fix #3: throttle mic-level updates to ~5/second and only on a real
+                // change, so the home screen does not recompose on every mic tick.
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastRmsEmitMs < 200L && kotlin.math.abs(normalized - lastRmsValue) < 0.03f) return
+                lastRmsEmitMs = now
+                lastRmsValue = normalized
                 _state.value = _state.value.copy(rmsNormalized = normalized)
             }
 
@@ -95,12 +120,23 @@ class SpeechRecognitionController(
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Mic busy, try again."
                     else -> "Couldn't hear speech (code $error)"
                 }
+                // v3 fix #5: on "no match", try once more by ourselves before telling
+                // Rio "didn't catch that" — one unclear word must not kill listening.
+                if (error == SpeechRecognizer.ERROR_NO_MATCH && !noMatchRetried && !userStopped) {
+                    noMatchRetried = true
+                    _state.value = _state.value.copy(isListening = true, rmsNormalized = 0f, lastError = null)
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        if (!userStopped) startListening(currentLanguageTag)
+                    }, 600L)
+                    return
+                }
                 _state.value = SpeechUiState(
                     isListening = false,
                     rmsNormalized = 0f,
                     activeLanguageLabel = langLabel,
                     lastError = msg
                 )
+                onSessionEnded?.invoke(msg)
             }
 
             override fun onResults(results: Bundle?) {
@@ -115,6 +151,7 @@ class SpeechRecognitionController(
                 if (transcript.isNotBlank()) {
                     onFinalTranscript(transcript)
                 }
+                onSessionEnded?.invoke(null)
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -134,7 +171,7 @@ class SpeechRecognitionController(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            if (languageTag == "auto" || languageTag.isBlank()) {
+            if (currentLanguageTag == "auto" || currentLanguageTag.isBlank()) {
                 // Multi-language / Auto-detect: never force en-US only!
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -145,8 +182,8 @@ class SpeechRecognitionController(
                     )
                 }
             } else {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLanguageTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, currentLanguageTag)
             }
         }
 
@@ -155,6 +192,7 @@ class SpeechRecognitionController(
     }
 
     fun stopListening() {
+        userStopped = true
         try {
             recognizer?.stopListening()
             recognizer?.cancel()
