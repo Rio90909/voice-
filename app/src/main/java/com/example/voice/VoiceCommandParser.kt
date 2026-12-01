@@ -190,6 +190,18 @@ object VoiceCommandParser {
                 return VoiceCommand.TextEditAction("copy")
             lower in setOf("paste", "paste text", "paste here") ->
                 return VoiceCommand.TextEditAction("paste")
+            // v3 Phase 3 fix #34 — voice editing in ANY app, not just the
+            // keyboard: delete / correct / next field / send, by voice.
+            lower in setOf("delete word", "delete last word", "erase last word", "delete that word") ->
+                return VoiceCommand.TextEditAction("delete_word")
+            lower in setOf("correct last word", "fix last word", "correct that", "fix that") ->
+                return VoiceCommand.TextEditAction("delete_word")
+            lower in setOf("delete all", "clear all", "delete everything", "clear everything") ->
+                return VoiceCommand.TextEditAction("delete_all")
+            lower in setOf("next field", "next box", "go to next field") ->
+                return VoiceCommand.TextEditAction("next_field")
+            lower in setOf("send message", "press send", "tap send") ->
+                return VoiceCommand.TextEditAction("send")
         }
 
         // 4. Voice Access Show Numbers & Zoomable Show Grid (English + Urdu)
@@ -242,9 +254,13 @@ object VoiceCommandParser {
 
         // 5. Go down / Go up / Go back / Go forward / Close it
         when {
-            lower in setOf("go down", "scroll down", "page down", "move down", "swipe down") ->
+            lower in setOf("go down", "scroll down", "page down", "move down", "swipe down",
+                "go down please", "scroll down please", "scroll down a little", "go down a bit",
+                "down", "neeche scroll karo", "neeche scroll") ->
                 return VoiceCommand.Scroll(ScrollDirection.DOWN)
-            lower in setOf("go up", "scroll up", "page up", "move up", "swipe up") ->
+            lower in setOf("go up", "scroll up", "page up", "move up", "swipe up",
+                "go up please", "scroll up please", "scroll up a little", "go up a bit",
+                "up", "upar scroll karo", "upar scroll") ->
                 return VoiceCommand.Scroll(ScrollDirection.UP)
             lower in setOf("scroll to top", "go to top", "top", "sab se upar") ->
                 return VoiceCommand.Scroll(ScrollDirection.TOP)
