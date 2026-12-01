@@ -49,8 +49,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -65,10 +67,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.firebase.ScheduledMessageDoc
+import com.example.firebase.UserPersonaProfile
+import com.example.firebase.VaultNoteDoc
+import com.example.firebase.VoiceMemoryItem
 import com.example.firebase.VoicePilotAiBrain
 import com.example.firebase.VoicePilotCloudRepository
+import com.example.firebase.VoiceScript
 import com.example.firebase.configureAppCheck
 import com.example.service.FloatingVoiceOverlayService
+import com.example.voice.SharedSpeechRecognition
 import com.example.ui.VoicePilotTab
 import com.example.ui.VoicePilotViewModel
 import com.example.ui.auth.AuthScreen
@@ -84,9 +92,23 @@ import com.example.ui.screens.VoicePulseOrbButton
 import com.example.ui.theme.VoicePilotTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+
+    override fun onResume() {
+        super.onResume()
+        // v3 fix #5/#9: the shared recognizer routes transcripts to the app
+        // while it is open, and the floating orb hides while the app is open.
+        SharedSpeechRecognition.setAppForeground(true)
+    }
+
+    override fun onPause() {
+        // The app is no longer in front — the orb takes over listening.
+        SharedSpeechRecognition.setAppForeground(false)
+        super.onPause()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -165,11 +187,26 @@ private fun VoicePilotAuthenticatedApp(
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val persona by viewModel.persona.collectAsStateWithLifecycle()
-    val memories by viewModel.memories.collectAsStateWithLifecycle()
-    val scripts by viewModel.scripts.collectAsStateWithLifecycle()
-    val scheduledMessages by viewModel.scheduledMessages.collectAsStateWithLifecycle()
-    val vaultNotes by viewModel.vaultNotes.collectAsStateWithLifecycle()
+    // v3 fix #7: home screen first, cloud second. The Firestore listeners for
+    // persona / memories / scripts / scheduled messages / vault notes only
+    // start ~1.2 s after the home screen appears, so the app opens fast —
+    // the home UI draws before any cloud work begins. The home tab does not
+    // use any of these; they populate if Rio opens Memory / Voice / Safety.
+    var cloudReady by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(1200L)
+        cloudReady = true
+    }
+    val persona by if (cloudReady) viewModel.persona.collectAsStateWithLifecycle()
+        else remember { mutableStateOf(UserPersonaProfile(userId = viewModel.currentUserId)) }
+    val memories by if (cloudReady) viewModel.memories.collectAsStateWithLifecycle()
+        else remember { mutableStateOf(emptyList<VoiceMemoryItem>()) }
+    val scripts by if (cloudReady) viewModel.scripts.collectAsStateWithLifecycle()
+        else remember { mutableStateOf(emptyList<VoiceScript>()) }
+    val scheduledMessages by if (cloudReady) viewModel.scheduledMessages.collectAsStateWithLifecycle()
+        else remember { mutableStateOf(emptyList<ScheduledMessageDoc>()) }
+    val vaultNotes by if (cloudReady) viewModel.vaultNotes.collectAsStateWithLifecycle()
+        else remember { mutableStateOf(emptyList<VaultNoteDoc>()) }
     val speechState by viewModel.speechState.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
     val spokenWordRange by viewModel.spokenWordRange.collectAsStateWithLifecycle()
@@ -330,6 +367,7 @@ private fun VoicePilotAuthenticatedApp(
                                     isListening = speechState.isListening,
                                     isVerifyingOwner = uiState.isVerifyingOwner,
                                     highlightedTargetId = highlightedTargetId,
+                                    lastTranscript = uiState.lastTranscript,
                                     onStartVoiceCommand = startVoiceCommandWithPermission,
                                     onRunDoctor = { viewModel.runDoctorAudit() },
                                     onRequestMic = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
@@ -348,7 +386,9 @@ private fun VoicePilotAuthenticatedApp(
                                     onToggleTalkBack = viewModel::setSpeakFeedbackEnabled,
                                     onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
                                     onOpenVoiceHub = { viewModel.selectTab(VoicePilotTab.HUB) },
-                                    onOpenVoiceLock = { viewModel.selectTab(VoicePilotTab.VOICE_LOCK) }
+                                    onOpenVoiceLock = { viewModel.selectTab(VoicePilotTab.VOICE_LOCK) },
+                                    onOpenKeyboard = { viewModel.selectTab(VoicePilotTab.KEYBOARD_READER) },
+                                    onOpenMemory = { viewModel.selectTab(VoicePilotTab.MEMORY_VAULT) }
                                 )
 
                                 VoicePilotTab.HUB -> VoiceHubScreen(
