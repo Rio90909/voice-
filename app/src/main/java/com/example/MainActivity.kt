@@ -26,11 +26,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.outlined.Chat
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Psychology
@@ -305,11 +307,13 @@ private fun VoicePilotAuthenticatedApp(
         else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
+    // v3 Phase 4 fix #49 — only FIVE pages: Home, AI, Voice, Keyboard,
+    // Settings. Memory, Translator and Tasks live inside the AI page now.
     val navItems = listOf(
         NavItemSpec(VoicePilotTab.SETUP, R.string.nav_home, Icons.Filled.Home, Icons.Outlined.Home),
+        NavItemSpec(VoicePilotTab.AI_CHAT, R.string.nav_ai, Icons.Filled.Chat, Icons.Outlined.Chat),
         NavItemSpec(VoicePilotTab.HUB, R.string.nav_hub, Icons.Filled.RecordVoiceOver, Icons.Outlined.RecordVoiceOver),
         NavItemSpec(VoicePilotTab.KEYBOARD_READER, R.string.nav_keyboard, Icons.Filled.Keyboard, Icons.Outlined.Keyboard),
-        NavItemSpec(VoicePilotTab.MEMORY_VAULT, R.string.nav_memory, Icons.Filled.Psychology, Icons.Outlined.Psychology),
         NavItemSpec(VoicePilotTab.VOICE_LOCK, R.string.nav_owner, Icons.Filled.Shield, Icons.Outlined.Shield)
     )
 
@@ -518,12 +522,21 @@ private fun VoicePilotAuthenticatedApp(
                                     chatBusy = uiState.chatBusy,
                                     isLive = isLiveConversation,
                                     liveMessages = liveMessages,
+                                    aiModel = settings.aiModel,
+                                    onAiModelChange = viewModel::setAiModel,
+                                    chatVoiceEnabled = settings.chatVoiceEnabled,
+                                    onChatVoiceToggle = viewModel::setChatVoiceEnabled,
                                     onSendChat = viewModel::sendChatMessage,
                                     onClearChat = viewModel::clearChat,
                                     onStartLive = viewModel::startLiveConversation,
                                     onStopLive = viewModel::stopLiveConversation,
                                     onSendLiveText = viewModel::sendLiveText,
-                                    onStartVoiceCommand = startVoiceCommandWithPermission
+                                    onStartVoiceCommand = startVoiceCommandWithPermission,
+                                    onSpeakMessage = viewModel::speakChatReply,
+                                    onAskAboutImage = viewModel::askAboutImage,
+                                    onOpenMemory = { viewModel.selectTab(VoicePilotTab.MEMORY_VAULT) },
+                                    onOpenTranslator = { viewModel.selectTab(VoicePilotTab.TRANSLATOR) },
+                                    onOpenTasks = { viewModel.selectTab(VoicePilotTab.TASKS) }
                                 )
 
                                 VoicePilotTab.TRANSLATOR -> TranslatorScreen(
@@ -565,6 +578,8 @@ private fun VoicePilotAuthenticatedApp(
                                     onToggleOwnerLock = viewModel::setOwnerLockEnabled,
                                     onSetThreshold = viewModel::setOwnerThreshold,
                                     onToggleSpeakFeedback = viewModel::setSpeakFeedbackEnabled,
+                                    onToggleAiVoice = viewModel::setAiVoiceEnabled,
+                                    onChatVoiceToggle = viewModel::setChatVoiceEnabled,
                                     onSetSafetyLevel = viewModel::setSafetyLevel,
                                     onSaveByokKey = viewModel::saveByokKey,
                                     onTestProvider = viewModel::testProviderConnection,

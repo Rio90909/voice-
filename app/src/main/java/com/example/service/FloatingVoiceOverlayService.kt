@@ -34,6 +34,8 @@ import com.example.accessibility.VoicePilotAccessibilityService
 import com.example.data.VoicePilotPreferences
 import com.example.security.PendingConfirmation
 import com.example.security.SafetyRunner
+import com.example.firebase.UserPersonaProfile
+import com.example.firebase.VoicePilotAiBrain
 import com.example.voice.OwnerVoiceProfileEngine
 import com.example.voice.SharedSpeechRecognition
 import com.example.voice.SpeechRecognitionController
@@ -99,6 +101,9 @@ class FloatingVoiceOverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var preferences: VoicePilotPreferences
     private lateinit var executor: VoiceCommandExecutor
+    // v3 Phase 4 fix #43 — the AI brain, so Rio can talk with the AI from
+    // the small floating mic outside the app.
+    private lateinit var aiBrain: VoicePilotAiBrain
     private lateinit var speechController: SpeechRecognitionController
 
     private var overlayView: View? = null
@@ -130,6 +135,7 @@ class FloatingVoiceOverlayService : Service() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         preferences = VoicePilotPreferences(applicationContext)
         executor = VoiceCommandExecutor(applicationContext, preferences)
+        aiBrain = VoicePilotAiBrain(applicationContext)
         // v3 fix #5: ONE shared recognizer for the whole app — the orb and the app
         // never fight for the mic any more. This service is the background consumer.
         speechController = SharedSpeechRecognition.get(applicationContext)
@@ -233,6 +239,15 @@ class FloatingVoiceOverlayService : Service() {
             } else {
                 attachOverlayIfNeeded()
             }
+            // v3 Phase 4 fix #47 — invisible voice access: when always
+            // listening is on and there is no mic to tap, start listening
+            // by itself so the service never sits silent.
+            if (!micOnlyMode && snapshot.alwaysListeningEnabled &&
+                !speechController.state.value.isListening &&
+                !VoicePilotAccessibilityService.bankingPaused.value
+            ) {
+                speechController.startListening(snapshot.speechLanguageTag)
+            }
         }
         _isRunning.value = true
         return START_STICKY
@@ -298,69 +313,12 @@ class FloatingVoiceOverlayService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayIfNeeded() {
         if (overlayView != null) return
-        // v3 fix #37: mic-only mode shows the tiny dictation mic instead of
-        // the full orb — same service, same recognizer, just a smaller view.
-        if (micOnlyMode) {
-            attachMicOnlyIfNeeded()
-            return
-        }
-        val view = LayoutInflater.from(this).inflate(R.layout.view_floating_voice_orb, null)
-        micButton = view.findViewById(R.id.floating_mic_button)
-        statusPill = view.findViewById(R.id.floating_status_pill)
-        statusTitle = view.findViewById(R.id.floating_status_title)
-        statusBody = view.findViewById(R.id.floating_status_body)
-
-        val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            layoutType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 320
-        }
-
-        var startX = 0
-        var startY = 0
-        var touchStartX = 0f
-        var touchStartY = 0f
-        var moved = false
-
-        micButton?.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = params.x; startY = params.y
-                    touchStartX = event.rawX; touchStartY = event.rawY
-                    moved = false; true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - touchStartX).toInt()
-                    val dy = (event.rawY - touchStartY).toInt()
-                    if (abs(dx) > 14 || abs(dy) > 14) {
-                        moved = true
-                        params.x = startX + dx; params.y = startY + dy
-                        windowManager.updateViewLayout(view, params)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) onFloatingMicTapped()
-                    true
-                }
-                else -> false
-            }
-        }
-        overlayView = view
-        windowManager.addView(view, params)
+        // v3 Phase 4 fix #47 — NO floating orb for voice access any more.
+        // Voice access just listens in the background, invisible, with no
+        // icon and no beep, like Voice Access. Only the tiny voice-typing
+        // mic (fix #37) ever shows, and only when that switch is on.
+        if (!micOnlyMode) return
+        attachMicOnlyIfNeeded()
     }
 
     /**
@@ -571,12 +529,31 @@ class FloatingVoiceOverlayService : Service() {
             speechController.stopListening()
             return
         }
+        // v3 Phase 4 fix #43 — talk with the AI from the small floating mic,
+        // outside the app: say "Hey VoicePilot …" or "Ask AI …" and the
+        // answer is spoken back, not typed into the box.
+        val aiQuestion = when {
+            lower.startsWith("hey voicepilot ") -> clean.substring("hey voicepilot ".length)
+            lower.startsWith("ask ai ") -> clean.substring("ask ai ".length)
+            lower.startsWith("hey ai ") -> clean.substring("hey ai ".length)
+            else -> null
+        }
+        if (aiQuestion != null && aiQuestion.isNotBlank()) {
+            serviceScope.launch {
+                val answer = withContext(Dispatchers.Default) {
+                    aiBrain.askChat(emptyList(), aiQuestion, UserPersonaProfile(), "Rio")
+                }
+                executor.speakReply(answer, force = true)
+            }
+            return
+        }
         serviceScope.launch {
             val a11y = VoicePilotAccessibilityService.getInstance()
             if (a11y == null) return@launch
             withContext(Dispatchers.Default) {
                 when (lower) {
                     "delete word", "delete last word" -> a11y.performFocusedTextEdit("delete_word")
+                    "delete letter", "delete one letter", "delete last letter" -> a11y.performFocusedTextEdit("delete_letter")
                     "delete all", "clear text", "clear all" -> a11y.performFocusedTextEdit("delete_all")
                     else -> a11y.appendIntoFocused(clean)
                 }

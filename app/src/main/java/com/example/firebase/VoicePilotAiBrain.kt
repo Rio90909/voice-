@@ -27,6 +27,20 @@ import java.util.concurrent.TimeUnit
 
 private const val TAG = "VoicePilotAiBrain"
 
+// v3 Phase 4 fix #42 — talk like Muse in a text chat: natural, warm, short.
+// Never like a robot, never like a raw prompt. This goes into every AI
+// prompt so the AI talks the same way in chat, in voice, and in the app.
+private const val NATURAL_TALK = "Talk like a friendly human assistant in a text chat — natural, warm, short, like Muse talking to Rio. Never sound like a robot or a raw instruction. Keep replies short unless he asks for more. Never repeat yourself or his words back."
+
+// v3 Phase 4 fix #56 — models the user can pick in the AI text section.
+// The Direct key works with all of these; the picker in the app shows them.
+val GEMINI_DIRECT_MODELS = listOf(
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.5-pro"
+)
+
 enum class ByokProvider(
     val id: String,
     val displayName: String,
@@ -115,6 +129,13 @@ class VoicePilotAiBrain(private val context: Context) {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    // v3 Phase 4 fix #56 — the model picked in the AI section (set by the
+    // ViewModel from saved settings). Default is the fast free one.
+    var directModel: String = ByokProvider.GEMINI_DIRECT.defaultModel
+
+    private fun directChatUrl(model: String): String =
+        "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
+
     private val decisionSchema = Schema.obj(
         properties = mapOf(
             "reply" to Schema.string(description = "Short spoken answer capped at 40 words. Never list long suggestions."),
@@ -198,6 +219,25 @@ class VoicePilotAiBrain(private val context: Context) {
             userSpeech.contains("compare", ignoreCase = true) ||
             userSpeech.contains("plan", ignoreCase = true)
 
+        // v3 Phase 4 fix #38 — the saved Direct Gemini key goes FIRST, before
+        // Firebase AI Logic (App Check can block Firebase). Only if the key
+        // is missing or fails do we try Firebase, then the other keys.
+        val directReply = tryDirectKey(
+            systemPrompt = "$NATURAL_TALK\n${profilePromptBlock(persona, "Rio")}",
+            userText = userSpeech
+        )
+        if (directReply != null) {
+            return AiBrainDecision(
+                reply = directReply,
+                modelUsed = "Gemini Direct (Your Key)",
+                confidence = 0.88,
+                suggestedAction = "answer",
+                target = "",
+                offlineFallback = false,
+                sourceNote = "Answered by your own Gemini key."
+            )
+        }
+
         val useSmart = isComplex && !warm
         val selectedModelName = if (useSmart) "Gemini 3.8 Flash" else "Gemini 3.5 Flash-Lite"
         val model = if (useSmart) smartModel else fastModel
@@ -212,7 +252,7 @@ class VoicePilotAiBrain(private val context: Context) {
             append("CHARACTER: ${persona.voiceCharacter}\n")
             if (memoryBlock.isNotBlank()) append("MEMORY: $memoryBlock\n")
             if (buttonsBlock.isNotBlank()) append("SCREEN BUTTONS: $buttonsBlock\n")
-            append("RULES: Reply once in under 20 words. Direct and clear. NEVER repeat yourself, NEVER repeat the user's words, and NEVER list example commands. Support English and Urdu.\n")
+            append("RULES: $NATURAL_TALK Reply once in under 20 words. Direct and clear. NEVER repeat yourself, NEVER repeat the user's words, and NEVER list example commands. Support English and Urdu.\n")
             append("USER SAID: $userSpeech")
         }
 
@@ -263,6 +303,8 @@ class VoicePilotAiBrain(private val context: Context) {
         append("He speaks English and Urdu (Roman Urdu too). Keep every reply short, ")
         append("plain, and spoken aloud — under 35 words unless he asks for more. ")
         append("Never list long options. Never repeat yourself. ")
+        append("Talk naturally, like Muse in a text chat — warm and human, never robotic. ")
+        append("Learn how he talks from his messages and answer in a way that fits him. ")
         append("His own words about himself: ${persona.userBioText}. ")
         append("Assistant character: ${persona.voiceCharacter}.")
     }
@@ -280,6 +322,15 @@ class VoicePilotAiBrain(private val context: Context) {
         if (offlineOnly || !isOnline()) {
             return offlineChatReply(userMessage)
         }
+        // v3 Phase 4 fix #38 — Direct key first here too, so chat answers
+        // come from his own key even when Firebase AI Logic is blocked.
+        val directReply = tryDirectKey(
+            systemPrompt = "$NATURAL_TALK\n${profilePromptBlock(persona, displayName)}\nLearn how $displayName talks from the history — his words, his style — and answer in a way that fits him. Fix his grammar gently when you repeat his words back.",
+            userText = history.takeLast(10).joinToString("\n") { (who, text) ->
+                "${if (who == "user") "USER" else "ASSISTANT"}: $text"
+            } + "\nUSER: $userMessage"
+        )
+        if (directReply != null) return directReply
         val prompt = buildString {
             append(profilePromptBlock(persona, displayName)).append("\n")
             append("You are VoicePilot, a friendly AI assistant chatting with $displayName.\n")
@@ -318,6 +369,9 @@ class VoicePilotAiBrain(private val context: Context) {
         if (!isOnline()) return offlineTranslate(text, fromTag, toTag)
         val fromName = languageName(fromTag)
         val toName = languageName(toTag)
+        // v3 Phase 4 fix #38 — translate tries the Direct key first too
+        // (it used to be Firebase-only, so it died with App Check).
+        translateViaGeminiDirect(text, fromName, toName)?.let { return it }
         return try {
             val response = withTimeout(30_000L) {
                 polishModel.generateContent(
@@ -374,6 +428,9 @@ class VoicePilotAiBrain(private val context: Context) {
             val fixed = EnglishGrammarFixer.fix(rawSpeech).fixed
             return fixed to "Offline Grammar Fix"
         }
+        // v3 Phase 4 fix #38 + #59 — polish tries the Direct key first, so
+        // real-time grammar fixing works even when Firebase is blocked.
+        polishViaGeminiDirect(rawSpeech, tone)?.let { return it to "Gemini Direct (Your Key)" }
         return try {
             val response = withTimeout(30_000L) {
                 polishModel.generateContent(
@@ -451,21 +508,44 @@ class VoicePilotAiBrain(private val context: Context) {
         }
         val apiKey = apiKeys.first()
 
-        // v3 fix #10: Gemini's own API authenticates with the x-goog-api-key
-        // header, not Bearer. A Bearer test against Google always fails.
+        // v3 fix #10 + Phase 4 fix #38: Gemini's own API authenticates with
+        // the x-goog-api-key header, not Bearer. And the test must prove a
+        // real generateContent answer works — the old list-models GET passed
+        // even when chat itself was broken. So we send one tiny real question.
         if (provider == ByokProvider.GEMINI_DIRECT) {
             return@withContext try {
+                val bodyJson = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().apply {
+                            put(
+                                JSONObject().apply {
+                                    put(
+                                        "parts",
+                                        JSONArray().apply {
+                                            put(JSONObject().put("text", "Reply with only the word OK."))
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    )
+                    put(
+                        "generationConfig",
+                        JSONObject().apply { put("maxOutputTokens", 10) }
+                    )
+                }
                 val req = Request.Builder()
-                    .url(provider.testEndpoint)
+                    .url(directChatUrl(directModel))
                     .header("x-goog-api-key", apiKey)
-                    .get()
+                    .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     val ms = System.currentTimeMillis() - start
                     if (resp.isSuccessful) {
-                        ProviderTestResult(true, "${provider.displayName} connected (${ms} ms).", ms)
+                        ProviderTestResult(true, "${provider.displayName} connected — it answers (${ms} ms).", ms)
                     } else {
-                        ProviderTestResult(false, "${provider.displayName} rejected key (HTTP ${resp.code}).", ms)
+                        ProviderTestResult(false, "${provider.displayName} rejected the chat call (HTTP ${resp.code}).", ms)
                     }
                 }
             } catch (e: Exception) {
@@ -519,13 +599,126 @@ class VoicePilotAiBrain(private val context: Context) {
             }
         }
         return AiBrainDecision(
-            reply = "AI voice unavailable ($reason). Switching to on-device voice.",
+            // v3 Phase 4 fix #38 — never show "AI voice unavailable" as an
+            // answer. One clear line saying why, in plain words.
+            reply = "I could not reach the AI right now ($reason). Check your internet or your key, and try again.",
             modelUsed = "On-Device Offline Fallback",
             confidence = 0.70,
             suggestedAction = "answer",
             target = "",
             offlineFallback = true
         )
+    }
+
+    // v3 Phase 4 fix #38 — one shared Direct-key text call. Returns the reply
+    // or null so the caller can fall through to Firebase / other keys.
+    private suspend fun tryDirectKey(systemPrompt: String, userText: String): String? {
+        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
+        for (key in keys) {
+            val reply = callGeminiDirectByok(key, userText, directModel, systemPrompt)
+            if (!reply.isNullOrBlank()) return reply
+        }
+        return null
+    }
+
+    private suspend fun translateViaGeminiDirect(text: String, fromName: String, toName: String): String? {
+        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
+        for (key in keys) {
+            val reply = callGeminiDirectByok(
+                key,
+                text,
+                directModel,
+                "Translate this text from $fromName to $toName. Return ONLY the translation, nothing else."
+            )
+            if (!reply.isNullOrBlank()) return reply
+        }
+        return null
+    }
+
+    private suspend fun polishViaGeminiDirect(rawSpeech: String, tone: String): String? {
+        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
+        for (key in keys) {
+            val reply = callGeminiDirectByok(
+                key,
+                rawSpeech,
+                directModel,
+                "Fix English grammar, punctuation, and clarity in a $tone tone. Keep Rio's own words and style. Return ONLY the polished text, nothing else."
+            )
+            if (!reply.isNullOrBlank()) return reply
+        }
+        return null
+    }
+
+    // v3 Phase 4 fix #50 — Gemini reads a picture: what is inside it, in
+    // plain words, and talks about it clearly. Direct key only (Firebase
+    // vision takes the same App Check path that can block it). The image
+    // arrives as base64 JPEG/PNG from the AI section's picture picker.
+    suspend fun askAboutImage(base64Image: String, mimeType: String, question: String): String {
+        if (!isOnline()) return "I need internet to look at this picture."
+        val keys = KeystoreCryptoManager.loadProviderKeys(context, ByokProvider.GEMINI_DIRECT.id)
+        if (keys.isEmpty()) return "Add your Gemini key in Safety & Keys first, then I can look at pictures."
+        val q = question.ifBlank { "What is in this picture? Describe it clearly in short plain words." }
+        for (key in keys) {
+            val reply = withContext(Dispatchers.IO) {
+                try {
+                    val bodyJson = JSONObject().apply {
+                        put(
+                            "contents",
+                            JSONArray().apply {
+                                put(
+                                    JSONObject().apply {
+                                        put(
+                                            "parts",
+                                            JSONArray().apply {
+                                                put(JSONObject().put("text", "$NATURAL_TALK\n$q"))
+                                                put(
+                                                    JSONObject().apply {
+                                                        put(
+                                                            "inlineData",
+                                                            JSONObject().apply {
+                                                                put("mimeType", mimeType)
+                                                                put("data", base64Image)
+                                                            }
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                        )
+                        put(
+                            "generationConfig",
+                            JSONObject().apply { put("maxOutputTokens", 300) }
+                        )
+                    }
+                    val request = Request.Builder()
+                        .url(directChatUrl(directModel))
+                        .header("x-goog-api-key", key)
+                        .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                        .build()
+                    httpClient.newCall(request).execute().use { resp ->
+                        if (!resp.isSuccessful) return@withContext null
+                        val raw = resp.body?.string().orEmpty()
+                        JSONObject(raw)
+                            .optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text")
+                            ?.trim()
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Gemini vision call failed", e)
+                    null
+                }
+            }
+            if (!reply.isNullOrBlank()) return reply
+        }
+        return "I could not read that picture right now. Try again when you are online."
     }
 
     /**
@@ -535,7 +728,12 @@ class VoicePilotAiBrain(private val context: Context) {
      * only — never from code. Returns the reply text, or null on any failure
      * so the caller can try the next provider, then the offline brain.
      */
-    private suspend fun callGeminiDirectByok(apiKey: String, userSpeech: String): String? =
+    private suspend fun callGeminiDirectByok(
+        apiKey: String,
+        userSpeech: String,
+        model: String = directModel,
+        systemPrompt: String = NATURAL_TALK
+    ): String? =
         withContext(Dispatchers.IO) {
             try {
                 val bodyJson = JSONObject().apply {
@@ -547,7 +745,7 @@ class VoicePilotAiBrain(private val context: Context) {
                                     put(
                                         "parts",
                                         JSONArray().apply {
-                                            put(JSONObject().put("text", "Reply in under 35 words. Direct and clear.\n\n$userSpeech"))
+                                            put(JSONObject().put("text", "$systemPrompt\n\n$userSpeech"))
                                         }
                                     )
                                 }
@@ -560,7 +758,7 @@ class VoicePilotAiBrain(private val context: Context) {
                     )
                 }
                 val request = Request.Builder()
-                    .url(ByokProvider.GEMINI_DIRECT.chatEndpoint)
+                    .url(directChatUrl(model))
                     .header("x-goog-api-key", apiKey)
                     .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
                     .build()

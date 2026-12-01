@@ -205,57 +205,59 @@ class VoiceCommandExecutor(
             is VoiceCommand.LongPressNumber -> handleTapNumber(a11y, command.number, longPress = true)
             is VoiceCommand.TapTarget -> handleTapTarget(a11y, command.label, longPress = false)
             is VoiceCommand.LongPressTarget -> handleTapTarget(a11y, command.label, longPress = true)
-            is VoiceCommand.Scroll -> handleScroll(a11y, command.direction)
+            is VoiceCommand.Scroll -> handleScroll(a11y, command.direction, command.steps)
             is VoiceCommand.SwipeHorizontal -> handleSwipeHorizontal(a11y, command.left)
             is VoiceCommand.GoBack -> {
                 val ok = a11y?.goBackAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Went Back", "Pressed Back.", "Going back.")
+                // v3 Phase 4 fix #46 — routine navigation stays SILENT on
+                // success (no "Going back."). Failures still speak.
+                if (ok) CommandExecutionOutcome(true, "Went Back", "Pressed Back.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to go back across apps.")
             }
             is VoiceCommand.GoHome -> {
                 val ok = a11y?.goHomeAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Home Screen", "Went to Home screen.", "Home.")
+                if (ok) CommandExecutionOutcome(true, "Home Screen", "Went to Home screen.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to go home.")
             }
             is VoiceCommand.OpenRecents -> {
                 val ok = a11y?.openRecentsAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Recent Apps", "Opened Recent Apps.", "Recent apps.")
+                if (ok) CommandExecutionOutcome(true, "Recent Apps", "Opened Recent Apps.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open recent apps.")
             }
             is VoiceCommand.OpenNotifications -> {
                 val ok = a11y?.openNotificationsAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Notifications", "Opened notification shade.", "Notifications.")
+                if (ok) CommandExecutionOutcome(true, "Notifications", "Opened notification shade.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open notifications.")
             }
             is VoiceCommand.OpenQuickSettings -> {
                 val ok = a11y?.openQuickSettingsAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Quick Settings", "Opened Quick Settings.", "Quick settings.")
+                if (ok) CommandExecutionOutcome(true, "Quick Settings", "Opened Quick Settings.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open quick settings.")
             }
             is VoiceCommand.TakeScreenshot -> {
                 val ok = a11y?.takeScreenshotAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Screenshot Taken", "Captured screenshot.", "Screenshot taken.")
+                if (ok) CommandExecutionOutcome(true, "Screenshot Taken", "Captured screenshot.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to take screenshots.")
             }
             is VoiceCommand.GoForward -> handleScroll(a11y, ScrollDirection.DOWN)
             is VoiceCommand.CloseCurrent -> {
                 val ok = a11y?.goHomeAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Closed", "Returned to Home.", "Closed.")
+                if (ok) CommandExecutionOutcome(true, "Closed", "Returned to Home.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to close apps.")
             }
             is VoiceCommand.CloseAllApps -> {
                 val ok = a11y?.openRecentsAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Close Apps", "Opened Recent Apps — say \"Clear all\" to close all.", "Opened recent apps.")
+                if (ok) CommandExecutionOutcome(true, "Close Apps", "Opened Recent Apps — say \"Clear all\" to close all.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to close apps.")
             }
             is VoiceCommand.OpenPowerMenu -> {
                 val ok = a11y?.openPowerMenuAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Power Menu", "Opened power menu.", "Power menu.")
+                if (ok) CommandExecutionOutcome(true, "Power Menu", "Opened power menu.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to open power menu.")
             }
             is VoiceCommand.LockPhone -> {
                 val ok = a11y?.lockPhoneAction() ?: false
-                if (ok) CommandExecutionOutcome(true, "Phone Locked", "Locked the screen.", "Locked.")
+                if (ok) CommandExecutionOutcome(true, "Phone Locked", "Locked the screen.", "")
                 else CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to lock the phone.")
             }
             is VoiceCommand.OpenSystemSetting -> handleOpenSystemSetting(command.settingKey, command.label)
@@ -327,7 +329,7 @@ class VoiceCommandExecutor(
                     success = true,
                     title = "Opened ${command.tabKey.replaceFirstChar { it.uppercase() }}",
                     detail = "Switched tab.",
-                    spokenFeedback = "Opened ${command.tabKey}."
+                    spokenFeedback = ""
                 )
             }
             is VoiceCommand.DirectMatchOrUnknown -> handleDirectFallback(a11y, command.rawText)
@@ -380,12 +382,22 @@ class VoiceCommandExecutor(
     // v3 Phase 2 fix #15: speak a reply in the Gemini AI voice when it is
     // on and a key is saved; otherwise fall back to the phone voice.
     // Returns true when anything was spoken.
-    suspend fun speakReply(text: String): Boolean {
+    suspend fun speakReply(text: String, force: Boolean = false): Boolean {
         val settings = preferences.getSnapshot()
-        if (!settings.speakFeedbackEnabled || text.isBlank()) return false
+        // v3 Phase 4 fix #39 — force=true is Rio asking to hear it (speaker
+        // button / "speak it"), so it speaks even with talk-back off.
+        if (!force && !settings.speakFeedbackEnabled || text.isBlank()) return false
+        // v3 Phase 4 fix #39 — never say the exact same reply twice in a row
+        // (the AI used to repeat itself). One copy is enough.
+        val now = System.currentTimeMillis()
+        if (text.equals(lastSpokenText, ignoreCase = true) && (now - lastSpokenTimeMs) < 30_000L) return false
         if (settings.aiVoiceEnabled) {
             val spokeAi = runCatching { geminiVoice.speak(text) }.getOrDefault(false)
-            if (spokeAi) return true
+            if (spokeAi) {
+                lastSpokenText = text
+                lastSpokenTimeMs = now
+                return true
+            }
         }
         speakAloud(text)
         return true
@@ -510,7 +522,10 @@ class VoiceCommandExecutor(
         )
     }
 
-    private fun handleScroll(a11y: VoicePilotAccessibilityService?, direction: ScrollDirection): CommandExecutionOutcome {
+    // v3 Phase 4 fix #54 — "double down" / "double up" scroll twice.
+    // v3 Phase 4 fix #46 — a successful scroll stays SILENT (no "Went
+    // down."). Only a failed scroll speaks, so Rio hears it when stuck.
+    private fun handleScroll(a11y: VoicePilotAccessibilityService?, direction: ScrollDirection, steps: Int = 1): CommandExecutionOutcome {
         // v3 Phase 3 fix #35 audit: TOP used to do a single backward scroll
         // (scrollScreen(forward=false)) — it never reached the top. It now
         // repeats "up" until the screen stops moving. DOWN/UP go through
@@ -519,20 +534,25 @@ class VoiceCommandExecutor(
             val inAppOk = InAppScreenRegistry.performScroll(direction)
             val ok = inAppOk || (a11y?.scrollToTop() ?: false)
             return if (ok) {
-                CommandExecutionOutcome(true, "Went to top", "Went to top.", "Went to top.")
+                CommandExecutionOutcome(true, "Went to top", "Went to top.", "")
             } else {
                 CommandExecutionOutcome(false, "Cannot Scroll", "Nothing scrollable here.")
             }
         }
-        val inAppOk = InAppScreenRegistry.performScroll(direction)
-        val ok = inAppOk || (a11y?.scrollScreen(forward = direction == ScrollDirection.DOWN) ?: false)
+        var ok = false
+        repeat(steps.coerceIn(1, 5)) {
+            val stepOk = InAppScreenRegistry.performScroll(direction) ||
+                (a11y?.scrollScreen(forward = direction == ScrollDirection.DOWN) ?: false)
+            ok = ok || stepOk
+            if (!stepOk) return@repeat
+        }
         val label = when (direction) {
             ScrollDirection.DOWN -> "Went down"
             ScrollDirection.UP -> "Went up"
             ScrollDirection.TOP -> "Went to top"
         }
         return if (ok) {
-            CommandExecutionOutcome(true, label, "$label.", label)
+            CommandExecutionOutcome(true, label, "$label.", "")
         } else {
             CommandExecutionOutcome(false, "Cannot Scroll", "Nothing scrollable here.")
         }
@@ -542,7 +562,8 @@ class VoiceCommandExecutor(
         val ok = a11y?.swipeHorizontal(swipeLeft = left) ?: false
         val dir = if (left) "left" else "right"
         return if (ok) {
-            CommandExecutionOutcome(true, "Swiped $dir", "Swiped $dir.", "Swiped $dir.")
+            // v3 Phase 4 fix #46 — silent on success, like every swipe.
+            CommandExecutionOutcome(true, "Swiped $dir", "Swiped $dir.", "")
         } else {
             CommandExecutionOutcome(false, "Accessibility Needed", "Turn on Accessibility to swipe across apps.")
         }
@@ -573,7 +594,7 @@ class VoiceCommandExecutor(
             } else {
                 context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opened $label.")
+            CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "")
         } catch (_: Exception) {
             CommandExecutionOutcome(false, "Unavailable", "Could not open $label.")
         }
@@ -593,13 +614,14 @@ class VoiceCommandExecutor(
         // 2. Try tapping matching text inside VoicePilot
         val tappedInApp = InAppScreenRegistry.findAndTap(appName)
         if (tappedInApp != null) {
-            return CommandExecutionOutcome(true, "Opened \"${tappedInApp.label}\"", "Opened ${tappedInApp.label}.", "Opened ${tappedInApp.label}.")
+            // v3 Phase 4 fix #46 — opening an app stays silent on success.
+            return CommandExecutionOutcome(true, "Opened \"${tappedInApp.label}\"", "Opened ${tappedInApp.label}.", "")
         }
 
         // 3. Try opening ANYTHING written with those words on the current screen across any app!
         if (a11y != null) {
             val (ok, msg) = a11y.tapByWords(appName, longPress = false)
-            if (ok) return CommandExecutionOutcome(true, "Opened \"$appName\"", msg, msg)
+            if (ok) return CommandExecutionOutcome(true, "Opened \"$appName\"", msg, "")
         }
 
         return CommandExecutionOutcome(
@@ -620,7 +642,7 @@ class VoiceCommandExecutor(
 
         if (query == "settings" || query == "device settings" || query == "سیٹنگز") {
             context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            return CommandExecutionOutcome(true, "Opened Settings", "Opened Settings.", "Opening Settings.")
+            return CommandExecutionOutcome(true, "Opened Settings", "Opened Settings.", "")
         }
 
         val pm = context.packageManager
@@ -636,7 +658,7 @@ class VoiceCommandExecutor(
                 context.startActivity(launch)
                 val label = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
                     .getOrDefault(rawQuery.replaceFirstChar { it.uppercase() })
-                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opening $label.")
+                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "")
             }
         }
 
@@ -669,7 +691,7 @@ class VoiceCommandExecutor(
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(launch)
                 val label = fuzzy.loadLabel(pm).toString()
-                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opening $label.")
+                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "")
             }
         }
 
@@ -700,7 +722,7 @@ class VoiceCommandExecutor(
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (intent.resolveActivity(pm) != null) {
                 context.startActivity(intent)
-                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "Opening $label.")
+                return CommandExecutionOutcome(true, "Opened $label", "Opened $label.", "")
             }
         }
 
@@ -1069,7 +1091,7 @@ class VoiceCommandExecutor(
         }
         return try {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            CommandExecutionOutcome(true, "Opened Website", "Opened $clean.", "Opened $clean.")
+            CommandExecutionOutcome(true, "Opened Website", "Opened $clean.", "")
         } catch (_: Exception) {
             CommandExecutionOutcome(false, "Website Unavailable", "Could not open $clean.")
         }
@@ -1080,7 +1102,7 @@ class VoiceCommandExecutor(
             return CommandExecutionOutcome(false, "Accessibility Off", "Turn on Accessibility to type in other apps.")
         }
         val (ok, msg) = a11y.typeIntoFocused(text)
-        return CommandExecutionOutcome(ok, if (ok) "Typed" else "Could Not Type", msg, msg)
+        return CommandExecutionOutcome(ok, if (ok) "Typed" else "Could Not Type", msg, if (ok) "" else msg)
     }
 
     private fun handleSearchChrome(query: String): CommandExecutionOutcome {
@@ -1096,7 +1118,7 @@ class VoiceCommandExecutor(
             } else {
                 context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
-            CommandExecutionOutcome(true, "Chrome Search", "Searching Chrome for \"$query\".", "Searching Chrome for $query.")
+            CommandExecutionOutcome(true, "Chrome Search", "Searching Chrome for \"$query\".", "")
         } catch (_: Exception) {
             CommandExecutionOutcome(false, "Browser Unavailable", "Could not open Chrome.")
         }
@@ -1107,7 +1129,7 @@ class VoiceCommandExecutor(
         val uri = Uri.parse("https://www.facebook.com/search/top/?q=$encoded")
         return try {
             context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            CommandExecutionOutcome(true, "Facebook Search", "Searching Facebook for \"$query\".", "Searching Facebook for $query.")
+            CommandExecutionOutcome(true, "Facebook Search", "Searching Facebook for \"$query\".", "")
         } catch (_: Exception) {
             CommandExecutionOutcome(false, "Facebook Unavailable", "Could not open Facebook.")
         }

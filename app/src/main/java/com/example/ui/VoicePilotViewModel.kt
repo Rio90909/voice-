@@ -274,6 +274,11 @@ class VoicePilotViewModel(
     init {
         refreshPermissions()
         refreshSavedByokState()
+        // v3 Phase 4 fix #56 — keep the AI brain on the model Rio picked in
+        // the AI section, the moment he picks it.
+        viewModelScope.launch {
+            preferences.settingsFlow.collect { aiBrain.directModel = it.aiModel }
+        }
         InAppScreenRegistry.setBookTextProvider { _uiState.value.loadedBook.currentChapter.text }
 
         // Observe banking pause & speech state to update expressive Orb Face
@@ -1069,11 +1074,52 @@ class VoicePilotViewModel(
                 chatMessages = _uiState.value.chatMessages + ChatMessage("ai", reply),
                 chatBusy = false
             )
-            if (settings.speakFeedbackEnabled) {
-                executor.speakReply(reply)
+            // v3 Phase 4 fix #39 — AI Chat is TEXT ONLY by default. It speaks
+            // only when Rio turns chat voice on (speaker button / "speak it").
+            if (settings.chatVoiceEnabled) {
+                executor.speakReply(reply, force = true)
             }
         }
     }
+
+    fun speakChatReply(text: String) {
+        if (text.isBlank()) return
+        viewModelScope.launch { executor.speakReply(text, force = true) }
+    }
+
+    // v3 Phase 4 fix #39 — one "Stop" that actually stops everything at
+    // once: the AI voice, the phone voice, and the live conversation.
+    fun stopSpeakingNow() {
+        executor.stopSpeaking()
+        runCatching { liveSession.stop() }
+        _uiState.value = _uiState.value.copy(orbFace = OrbFaceState.IDLE)
+    }
+
+    // v3 Phase 4 fix #50 — ask Gemini about a picture: what is inside it.
+    // The picture arrives as base64 from the AI section's picker.
+    fun askAboutImage(base64Image: String, mimeType: String, question: String) {
+        if (base64Image.isBlank() || _uiState.value.chatBusy) return
+        val q = question.trim().ifBlank { "What is in this picture?" }
+        _uiState.value = _uiState.value.copy(
+            chatMessages = _uiState.value.chatMessages + ChatMessage("user", "Picture: $q"),
+            chatBusy = true
+        )
+        viewModelScope.launch {
+            val settings = preferences.getSnapshot()
+            val reply = withContext(Dispatchers.Default) {
+                aiBrain.askAboutImage(base64Image, mimeType, q)
+            }
+            _uiState.value = _uiState.value.copy(
+                chatMessages = _uiState.value.chatMessages + ChatMessage("ai", reply),
+                chatBusy = false
+            )
+            if (settings.chatVoiceEnabled) {
+                executor.speakReply(reply, force = true)
+            }
+        }
+    }
+
+    // v3 Phase 4 fix #56: the model picked in the AI text section.
 
     fun clearChat() {
         _uiState.value = _uiState.value.copy(chatMessages = emptyList())
@@ -1176,6 +1222,16 @@ class VoicePilotViewModel(
     // --- v3 Phase 2: Wake word (#18) + AI voice / cloud mode (#15/#29) ---
     fun setAiVoiceEnabled(enabled: Boolean) {
         viewModelScope.launch { preferences.setAiVoiceEnabled(enabled) }
+    }
+
+    // v3 Phase 4 (#56): the model picked in the AI text section.
+    fun setAiModel(model: String) {
+        viewModelScope.launch { preferences.setAiModel(model) }
+    }
+
+    // v3 Phase 4 (#39): AI Chat speaks only when Rio asks it to.
+    fun setChatVoiceEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setChatVoiceEnabled(enabled) }
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {

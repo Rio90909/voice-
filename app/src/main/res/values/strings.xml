@@ -8,9 +8,10 @@
     <!-- v3 fix #8: short nav labels so nothing clips on a narrow phone. -->
     <string name="nav_home">Home</string>
     <string name="nav_hub">Voice</string>
+    <string name="nav_ai">AI</string>
     <string name="nav_keyboard">Keys</string>
     <string name="nav_memory">Memory</string>
-    <string name="nav_owner">Safety</string>
+    <string name="nav_owner">Settings</string>
 
     <string name="hero_title">VoicePilot</string>
     <string name="hero_subtitle">English + Urdu hands-free control, Gemini AI + offline fallback, voice keyboard, and encrypted vault.</string>

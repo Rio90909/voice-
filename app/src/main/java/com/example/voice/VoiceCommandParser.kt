@@ -19,7 +19,7 @@ sealed class VoiceCommand {
     data object HideGrid : VoiceCommand()
     data class ZoomGrid(val cell: Int) : VoiceCommand()
     data object ResetGrid : VoiceCommand()
-    data class Scroll(val direction: ScrollDirection) : VoiceCommand()
+    data class Scroll(val direction: ScrollDirection, val steps: Int = 1) : VoiceCommand()
     data class SwipeHorizontal(val left: Boolean) : VoiceCommand()
     data object GoBack : VoiceCommand()
     data object GoHome : VoiceCommand()
@@ -163,9 +163,9 @@ object VoiceCommandParser {
             lower.contains("phone ko lock kar do") || lower.contains("phone lock kar do") ||
                 lower.contains("lock the phone") || lower.contains("lock phone") || lower.contains("فون کو لاک کر دو") ->
                 return VoiceCommand.LockPhone
-            lower in setOf("swipe left", "scroll left", "go left", "bayen", "بائیں") ->
+            lower in setOf("swipe left", "scroll left", "go left", "bayen", "بائیں", "left", "wrong") ->
                 return VoiceCommand.SwipeHorizontal(left = true)
-            lower in setOf("swipe right", "scroll right", "go right", "dayen", "دائیں") ->
+            lower in setOf("swipe right", "scroll right", "go right", "dayen", "دائیں", "right") ->
                 return VoiceCommand.SwipeHorizontal(left = false)
             // Media Playback (English + Urdu)
             lower in setOf("play music", "pause music", "resume music", "play pause", "pause", "resume") ->
@@ -194,6 +194,9 @@ object VoiceCommandParser {
             // keyboard: delete / correct / next field / send, by voice.
             lower in setOf("delete word", "delete last word", "erase last word", "delete that word") ->
                 return VoiceCommand.TextEditAction("delete_word")
+            // v3 Phase 4 fix #60 — delete ONE letter at a time.
+            lower in setOf("delete letter", "delete one letter", "delete last letter", "erase last letter", "backspace") ->
+                return VoiceCommand.TextEditAction("delete_letter")
             lower in setOf("correct last word", "fix last word", "correct that", "fix that") ->
                 return VoiceCommand.TextEditAction("delete_word")
             lower in setOf("delete all", "clear all", "delete everything", "clear everything") ->
@@ -254,6 +257,16 @@ object VoiceCommandParser {
 
         // 5. Go down / Go up / Go back / Go forward / Close it
         when {
+            // v3 Phase 4 fix #54 — Rio's short words: "down" goes down,
+            // "up" goes up, "double down" goes down more, "double up" goes
+            // up more, and "double" alone means up. "wrong" (opposite of
+            // right) means left — see the swipe sets above.
+            lower in setOf("double down", "down down", "scroll down twice") ->
+                return VoiceCommand.Scroll(ScrollDirection.DOWN, steps = 2)
+            lower in setOf("double up", "up up", "scroll up twice") ->
+                return VoiceCommand.Scroll(ScrollDirection.UP, steps = 2)
+            lower == "double" ->
+                return VoiceCommand.Scroll(ScrollDirection.UP, steps = 1)
             lower in setOf("go down", "scroll down", "page down", "move down", "swipe down",
                 "go down please", "scroll down please", "scroll down a little", "go down a bit",
                 "down", "neeche scroll karo", "neeche scroll") ->

@@ -61,7 +61,9 @@ private enum class ShiftState { OFF, ONCE, CAPS_LOCK }
  *   English, GIF, Settings, Clipboard, Voice). No separate number row.
  * - Spacebar cursor trackpad (drag finger on spacebar to move cursor)
  * - Swipe-left or long-press Backspace to delete whole words
- * - Built-in Voice Access toolbar triggers (Show Grid, Show Numbers) from inside any app
+ * - v3 Phase 4 fix #58: NO Voice Access buttons on the keyboard any more
+ *   (no Grid, no Numbers pills) — the keyboard stays smooth and focused on
+ *   typing + grammar. Grid/Numbers still work by VOICE ("show grid").
  * - Offline 8-word suggestion strip, Emoji Picker, Clipboard History, Incognito Mode, 3 Premium Themes
  */
 class VoiceInputMethodService : InputMethodService() {
@@ -415,45 +417,7 @@ class VoiceInputMethodService : InputMethodService() {
             )
         }
 
-        // 5. Voice Access Grid right from keyboard!
-        bar.addView(
-            KeyboardUiFactory.createToolbarPill(
-                context = this,
-                theme = themeStyle,
-                density = density,
-                label = "⊞ Grid"
-            ) {
-                triggerHaptic()
-                val a11y = VoicePilotAccessibilityService.getInstance()
-                if (a11y != null) {
-                    a11y.showGridOverlay()
-                    statusText?.text = "Voice Access Grid ON"
-                } else {
-                    statusText?.text = "Enable Accessibility for Grid"
-                }
-            }
-        )
-
-        // 6. Voice Access Numbers right from keyboard!
-        bar.addView(
-            KeyboardUiFactory.createToolbarPill(
-                context = this,
-                theme = themeStyle,
-                density = density,
-                label = "# Nums"
-            ) {
-                triggerHaptic()
-                val a11y = VoicePilotAccessibilityService.getInstance()
-                if (a11y != null) {
-                    val count = a11y.showNumbersOverlay()
-                    statusText?.text = if (count > 0) "Showing $count numbers" else "No buttons on screen"
-                } else {
-                    statusText?.text = "Enable Accessibility for #"
-                }
-            }
-        )
-
-        // 7. Clipboard History drawer
+        // 5. Clipboard History drawer
         bar.addView(
             KeyboardUiFactory.createToolbarPill(
                 context = this,
@@ -469,7 +433,7 @@ class VoiceInputMethodService : InputMethodService() {
             }
         )
 
-        // 8. Emoji Picker drawer
+        // 6. Emoji Picker drawer
         bar.addView(
             KeyboardUiFactory.createToolbarPill(
                 context = this,
@@ -484,7 +448,7 @@ class VoiceInputMethodService : InputMethodService() {
             }
         )
 
-        // 9. Incognito Mode
+        // 7. Incognito Mode
         bar.addView(
             KeyboardUiFactory.createToolbarPill(
                 context = this,
@@ -579,14 +543,14 @@ class VoiceInputMethodService : InputMethodService() {
         // Row 1: Q..P (with corner numbers)
         root.addView(
             buildCharRow(
-                KeyboardLayouts.qwertyRow1, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper,
+                KeyboardLayouts.qwertyRow1, density, heightDp = 48f, textSizeSp = 18f, uppercase = isUpper,
                 cornerLabels = numberCorners,
                 onLongPressChar = { number -> triggerHaptic(); commitRaw(number) }
             )
         )
 
         // Row 2: A..L (centered with subtle side inset)
-        val row2 = buildCharRow(KeyboardLayouts.qwertyRow2, density, heightDp = 44f, textSizeSp = 17.5f, uppercase = isUpper)
+        val row2 = buildCharRow(KeyboardLayouts.qwertyRow2, density, heightDp = 48f, textSizeSp = 18f, uppercase = isUpper)
         val row2Pad = KeyboardUiFactory.dp(density, 14f)
         row2.setPadding(row2Pad, 0, row2Pad, 0)
         root.addView(row2)
@@ -611,7 +575,7 @@ class VoiceInputMethodService : InputMethodService() {
                 density = density,
                 label = shiftLabel,
                 weight = 1.45f,
-                heightDp = 44f,
+                heightDp = 48f,
                 isSpecial = shiftState == ShiftState.OFF,
                 isAccent = shiftState != ShiftState.OFF,
                 textSizeSp = 17f
@@ -630,7 +594,7 @@ class VoiceInputMethodService : InputMethodService() {
         for (ch in KeyboardLayouts.qwertyRow3) {
             val out = if (isUpper) ch.uppercase() else ch
             row3.addView(
-                KeyboardUiFactory.createKeyButton(this, themeStyle, density, out, weight = 1f, heightDp = 44f) {
+                KeyboardUiFactory.createKeyButton(this, themeStyle, density, out, weight = 1f, heightDp = 48f) {
                     typeCharacter(out)
                 }
             )
@@ -862,13 +826,13 @@ class VoiceInputMethodService : InputMethodService() {
 
         // ?123 / ABC
         row.addView(
-            KeyboardUiFactory.createKeyButton(this, themeStyle, density, leftModeLabel, weight = 1.25f, heightDp = 46f, isSpecial = true, textSizeSp = 13f) {
+            KeyboardUiFactory.createKeyButton(this, themeStyle, density, leftModeLabel, weight = 1.25f, heightDp = 48f, isSpecial = true, textSizeSp = 13f) {
                 triggerHaptic(); onLeftModeClick()
             }
         )
 
         // Comma / Next Keyboard on long press
-        val commaBtn = KeyboardUiFactory.createKeyButton(this, themeStyle, density, ",", weight = 0.85f, heightDp = 46f, isSpecial = true, textSizeSp = 18f) {
+        val commaBtn = KeyboardUiFactory.createKeyButton(this, themeStyle, density, ",", weight = 0.85f, heightDp = 48f, isSpecial = true, textSizeSp = 18f) {
             triggerHaptic(); commitRaw(", ")
         }
         commaBtn.setOnLongClickListener { triggerHaptic(); switchKeyboard(); true }
@@ -876,7 +840,7 @@ class VoiceInputMethodService : InputMethodService() {
 
         // Spacebar with Cursor Trackpad (drag left/right to move cursor!)
         val spaceBtn = KeyboardUiFactory.createKeyButton(
-            this, themeStyle, density, "English  ◀ • ▶", weight = 3.2f, heightDp = 46f, textSizeSp = 12.5f
+            this, themeStyle, density, "English  ◀ • ▶", weight = 3.2f, heightDp = 48f, textSizeSp = 12.5f
         ) {}
         spaceBtn.setTextColor(themeStyle.mutedTextColor)
         var lastX = 0f
@@ -923,7 +887,7 @@ class VoiceInputMethodService : InputMethodService() {
         // Enter / Send / Search — LONG-PRESS shrinks the keyboard to one side
         // and shows the options menu (Auto Translate, Grammar Fix, Perfect
         // English, GIF, Settings, Clipboard, Voice).
-        val sendBtn = KeyboardUiFactory.createKeyButton(this, themeStyle, density, resolveEnterLabel(), weight = 1.45f, heightDp = 46f, isAccent = true, textSizeSp = 13f) {
+        val sendBtn = KeyboardUiFactory.createKeyButton(this, themeStyle, density, resolveEnterLabel(), weight = 1.45f, heightDp = 48f, isAccent = true, textSizeSp = 13f) {
             triggerHaptic(); handleEnterAction()
         }
         sendBtn.setOnLongClickListener { triggerHaptic(); onSendLongPress(); true }
@@ -1032,7 +996,7 @@ class VoiceInputMethodService : InputMethodService() {
     @SuppressLint("ClickableViewAccessibility")
     private fun createSmartBackspaceKey(density: Float, weight: Float): Button {
         val btn = KeyboardUiFactory.createKeyButton(
-            this, themeStyle, density, "⌫", weight = weight, heightDp = 44f, isSpecial = true, textSizeSp = 17f
+            this, themeStyle, density, "⌫", weight = weight, heightDp = 48f, isSpecial = true, textSizeSp = 17f
         ) {}
         btn.setTextColor(Color.parseColor("#FCA5A5"))
         var downX = 0f

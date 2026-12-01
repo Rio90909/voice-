@@ -610,6 +610,19 @@ class VoicePilotAccessibilityService : AccessibilityService() {
                 val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                 ok to if (ok) "Deleted last word." else "Could not delete here."
             }
+            // v3 Phase 4 fix #60 — delete ONE letter (like pressing
+            // backspace once). "delete word" already existed; this is the
+            // single-letter option Rio asked for.
+            "delete_letter" -> {
+                val text = focused.text?.toString().orEmpty()
+                if (text.isEmpty()) return false to "Nothing to delete."
+                val kept = text.dropLast(1)
+                val args = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, kept)
+                }
+                val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                ok to if (ok) "Deleted one letter." else "Could not delete here."
+            }
             "delete_all" -> {
                 val args = android.os.Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")

@@ -56,6 +56,12 @@ data class VoicePilotSettings(
     val userDisplayName: String = "Rio",
     val translateFrom: String = "ur-PK",
     val translateTo: String = "en-US",
+    // v3 Phase 4 (#56): the Gemini model picked in the AI text section.
+    val aiModel: String = "gemini-2.5-flash",
+    // v3 Phase 4 (#39): AI Chat replies are TEXT ONLY by default — the AI
+    // speaks only when Rio taps the speaker or says "speak it". Commands
+    // still get one short spoken confirmation (speakFeedbackEnabled).
+    val chatVoiceEnabled: Boolean = false,
     // v3 Phase 3 (#37): tiny floating mic ONLY for voice typing (Wispr Flow style).
     // Separate switch from the full floating orb; position is remembered.
     val voiceTypingMicEnabled: Boolean = false,
@@ -89,6 +95,8 @@ class VoicePilotPreferences(private val context: Context) {
         val SPEECH_LANGUAGE_TAG = stringPreferencesKey("speech_language_tag")
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val AI_VOICE_ENABLED = booleanPreferencesKey("ai_voice_enabled")
+        val AI_MODEL = stringPreferencesKey("ai_model")
+        val CHAT_VOICE_ENABLED = booleanPreferencesKey("chat_voice_enabled")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
         val WAKE_WORD_PHRASE = stringPreferencesKey("wake_word_phrase")
         val CLOUD_MODE = stringPreferencesKey("cloud_mode")
@@ -122,6 +130,8 @@ class VoicePilotPreferences(private val context: Context) {
             speechLanguageTag = prefs[Keys.SPEECH_LANGUAGE_TAG] ?: "en-US",
             speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
             aiVoiceEnabled = prefs[Keys.AI_VOICE_ENABLED] ?: true,
+            aiModel = prefs[Keys.AI_MODEL] ?: "gemini-2.5-flash",
+            chatVoiceEnabled = prefs[Keys.CHAT_VOICE_ENABLED] ?: false,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: false,
             wakeWordPhrase = prefs[Keys.WAKE_WORD_PHRASE] ?: "hey voicepilot",
             cloudMode = prefs[Keys.CLOUD_MODE] ?: "auto",
@@ -222,6 +232,17 @@ class VoicePilotPreferences(private val context: Context) {
 
     suspend fun setAiVoiceEnabled(enabled: Boolean) {
         context.voicePilotDataStore.edit { prefs -> prefs[Keys.AI_VOICE_ENABLED] = enabled }
+    }
+
+    // v3 Phase 4 (#56): the model picked in the AI section.
+    suspend fun setAiModel(model: String) {
+        val clean = model.trim().ifBlank { "gemini-2.5-flash" }
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.AI_MODEL] = clean }
+    }
+
+    // v3 Phase 4 (#39): AI Chat speaks only when Rio asks it to.
+    suspend fun setChatVoiceEnabled(enabled: Boolean) {
+        context.voicePilotDataStore.edit { prefs -> prefs[Keys.CHAT_VOICE_ENABLED] = enabled }
     }
 
     suspend fun setWakeWordEnabled(enabled: Boolean) {

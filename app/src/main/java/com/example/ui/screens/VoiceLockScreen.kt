@@ -82,6 +82,9 @@ fun VoiceLockScreen(
     onToggleOwnerLock: (Boolean) -> Unit,
     onSetThreshold: (Float) -> Unit,
     onToggleSpeakFeedback: (Boolean) -> Unit,
+    // v3 Phase 4 fix #57 — voice-option switches for the Voice card below.
+    onToggleAiVoice: (Boolean) -> Unit,
+    onChatVoiceToggle: (Boolean) -> Unit,
     onSetSafetyLevel: (SafetyLevel) -> Unit,
     onSaveByokKey: (ByokProvider, String) -> Unit,
     onTestProvider: (ByokProvider) -> Unit,
@@ -106,6 +109,77 @@ fun VoiceLockScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
+        // v3 Phase 4 fix #57 — which voice option HAS a voice, and which
+        // does not. The AI voice needs a saved Gemini key; the phone voice
+        // always works. Chat voice replies are text-only unless switched on.
+        item {
+            val geminiKeySaved = ByokProvider.GEMINI_DIRECT.id in savedByokProviders
+            val aiVoiceHasVoice = geminiKeySaved && settings.aiVoiceEnabled
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Voice", style = MaterialTheme.typography.titleLarge)
+                        }
+                        StatusPillBadge(
+                            text = if (aiVoiceHasVoice) "AI VOICE READY" else "PHONE VOICE",
+                            isPositive = true
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("AI voice (Gemini)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                if (geminiKeySaved) "Has voice — your Gemini key is saved."
+                                else "No voice — add your Gemini key below first.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.aiVoiceEnabled,
+                            enabled = geminiKeySaved,
+                            onCheckedChange = onToggleAiVoice,
+                            modifier = Modifier.testTag("ai_voice_switch")
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Phone voice", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Has voice — always works, no key needed.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        StatusPillBadge(text = "HAS VOICE", isPositive = true)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("AI Chat voice replies", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                if (settings.chatVoiceEnabled) "AI reads its chat replies aloud."
+                                else "Off — chat replies are text only. Tap the speaker on any reply to hear it.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.chatVoiceEnabled,
+                            onCheckedChange = onChatVoiceToggle,
+                            modifier = Modifier.testTag("chat_voice_switch")
+                        )
+                    }
+                }
+            }
+        }
+
         // 1. 3 Safety Levels + Hardline Banking & Password Guard
         item {
             val activeSafety = runCatching { SafetyLevel.valueOf(persona.safetyLevel) }.getOrDefault(SafetyLevel.MEDIUM)
