@@ -37,3 +37,18 @@ val MintLight = Color(0xFF047857)
 val MintContainerLight = Color(0xFFD1FAE5)
 val InkDark = Color(0xFF0B1226)
 val InkMutedDark = Color(0xFF475569)
+
+// v3 Pink Rose palette — the final approved VoicePilot look (Rio, 2026-12-01).
+// Soft pink background, white cards, deep pink accents, dusty-rose text.
+val PinkRoseBackground = Color(0xFFFFF7F9)
+val PinkRoseSurface = Color(0xFFFFFFFF)
+val PinkRoseSurfaceMuted = Color(0xFFFDE7F0)
+val PinkRosePrimary = Color(0xFFDB2777)
+val PinkRosePrimaryDark = Color(0xFFBE185D)
+val PinkRosePrimaryLight = Color(0xFFF472B6)
+val PinkRoseOnPrimary = Color(0xFFFFFFFF)
+val PinkRoseText = Color(0xFF5B2A3A)
+val PinkRoseTextMuted = Color(0xFF8A4A52)
+val PinkRoseBorder = Color(0xFFF3BCC7)
+val PinkRoseSuccess = Color(0xFF16A34A)
+val PinkRoseWarning = Color(0xFFD97706)
