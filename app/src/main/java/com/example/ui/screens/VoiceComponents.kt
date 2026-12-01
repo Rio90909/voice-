@@ -56,9 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.ui.theme.ElectricCobalt
-import com.example.ui.theme.ElectricCobaltBright
-import com.example.ui.theme.ListeningCoral
+import com.example.ui.theme.PinkRosePrimary
+import com.example.ui.theme.PinkRosePrimaryLight
 import com.example.ui.theme.SignalMint
 import com.example.voice.CommandExecutionOutcome
 import com.example.voice.InAppScreenRegistry
@@ -150,10 +149,11 @@ fun VoicePulseOrbButton(
         label = "ringPulse"
     )
 
+    // v3 Pink Mic: pink gradient idle, brighter pink + pulse while listening.
     val gradientColors = if (active) {
-        listOf(ListeningCoral, Color(0xFFDC2626))
+        listOf(Color(0xFFFDE7F0), Color(0xFFF9A8D4), Color(0xFFF472B6), Color(0xFFEC4899))
     } else {
-        listOf(ElectricCobaltBright, ElectricCobalt)
+        listOf(Color(0xFFFBCFE8), Color(0xFFF472B6), Color(0xFFEC4899), Color(0xFFDB2777))
     }
 
     Box(
@@ -169,7 +169,7 @@ fun VoicePulseOrbButton(
                 val baseRadius = (size.toPx() / 2f)
                 val ringRadius = baseRadius + (pulse * 12.dp.toPx()) + (amplitude * 8.dp.toPx())
                 drawCircle(
-                    color = ListeningCoral.copy(alpha = (1f - pulse) * 0.45f),
+                    color = PinkRosePrimaryLight.copy(alpha = (1f - pulse) * 0.45f),
                     radius = ringRadius
                 )
             }
@@ -209,7 +209,7 @@ fun AcousticWaveformBars(
         label = "wavePhase"
     )
 
-    val activeColor = if (active) ListeningCoral else ElectricCobaltBright
+    val activeColor = if (active) PinkRosePrimary else PinkRosePrimaryLight
     val idleColor = MaterialTheme.colorScheme.outline
 
     Canvas(
@@ -261,7 +261,7 @@ fun LiveVoiceFeedbackBanner(
     AnimatedVisibility(visible = visible, modifier = modifier) {
         val borderColor by animateColorAsState(
             targetValue = when {
-                isVerifyingOwner || speechState.isListening -> ListeningCoral
+                isVerifyingOwner || speechState.isListening -> PinkRosePrimary
                 isSpeaking -> SignalMint
                 lastOutcome?.success == true -> SignalMint
                 speechState.lastError != null || lastOutcome?.success == false -> Color(0xFFF59E0B)
@@ -350,11 +350,11 @@ fun LiveVoiceFeedbackBanner(
                         Icon(
                             imageVector = Icons.Default.Stop,
                             contentDescription = "Stop reading aloud",
-                            tint = ListeningCoral,
+                            tint = PinkRosePrimary,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Stop", color = ListeningCoral)
+                        Text("Stop", color = PinkRosePrimary)
                     }
                 }
             }
