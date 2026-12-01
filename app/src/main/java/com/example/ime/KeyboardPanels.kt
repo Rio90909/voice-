@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
@@ -142,6 +143,22 @@ object KeyboardUiFactory {
         layoutParams = LinearLayout.LayoutParams(0, dp(density, heightDp), weight).apply {
             marginStart = dp(density, 2.5f)
             marginEnd = dp(density, 2.5f)
+        }
+        // v3 Phase 3 fix #33 — key-press animation: the key dips in (scale
+        // 0.92, transform only, ~60 ms) while pressed and springs back
+        // (~120 ms) on release. It never blocks the tap — the listener
+        // returns false so the click still fires.
+        setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(60L).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                }
+            }
+            false
         }
         setOnClickListener { onClick() }
     }
